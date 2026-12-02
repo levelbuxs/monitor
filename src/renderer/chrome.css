@@ -1,0 +1,518 @@
+/* Driftwatch custom chrome and surface layer.
+   Loaded after styles.css. The main window is frameless; this file draws the
+   draggable title band and the window controls, then gives controls a more
+   tactile hover/press treatment. */
+
+:root {
+  --spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --spring-soft: cubic-bezier(0.34, 1.35, 0.64, 1);
+  --chrome-h: 68px;
+}
+
+html {
+  background: #eef2fa;
+}
+
+body {
+  min-height: 100%;
+  border-radius: 16px;
+  background:
+    radial-gradient(1100px 560px at 8% -12%, rgba(99, 102, 241, 0.16), transparent 62%),
+    radial-gradient(950px 480px at 102% -6%, rgba(14, 165, 233, 0.13), transparent 58%),
+    radial-gradient(760px 560px at 50% 112%, rgba(124, 58, 237, 0.08), transparent 62%),
+    linear-gradient(180deg, #f7f9ff 0%, #eef2fa 54%, #f4f6fc 100%);
+  background-attachment: fixed;
+  transition: border-radius var(--base);
+}
+
+body.is-maximized,
+body.is-fullscreen {
+  border-radius: 0;
+}
+
+/* ---------------------------------------------------------- window chrome */
+
+/* The whole top band is the drag handle. Controls opt out below. */
+.topbar {
+  height: var(--chrome-h);
+  padding: 12px 14px 12px 22px;
+  gap: 16px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.88), rgba(255, 255, 255, 0.7)),
+    radial-gradient(700px 120px at 14% 0, rgba(99, 102, 241, 0.1), transparent 70%);
+  border-bottom: 1px solid rgba(214, 221, 238, 0.86);
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.035);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-app-region: drag;
+  user-select: none;
+  transition: border-radius var(--base), box-shadow var(--base);
+}
+
+body.is-maximized .topbar,
+body.is-fullscreen .topbar {
+  border-radius: 0;
+}
+
+.topbar::after {
+  background: linear-gradient(90deg, transparent, rgba(99, 102, 241, 0.45), rgba(14, 165, 233, 0.32), transparent);
+}
+
+.topbar button,
+.topbar input,
+.topbar select,
+.topbar a,
+.window-controls {
+  -webkit-app-region: no-drag;
+}
+
+.topbar-right {
+  margin-left: auto;
+  gap: 10px;
+  -webkit-app-region: no-drag;
+}
+
+.brand {
+  gap: 10px;
+}
+
+.mark {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: linear-gradient(150deg, #eef2ff, #e5e9ff 52%, #e0f2fe);
+  box-shadow:
+    inset 0 0 0 1px rgba(79, 70, 229, 0.16),
+    0 5px 14px rgba(79, 70, 229, 0.16);
+  transition: transform var(--base), box-shadow var(--base);
+}
+
+.brand:hover .mark {
+  transform: translateY(-1px) rotate(-2deg);
+  box-shadow:
+    inset 0 0 0 1px rgba(79, 70, 229, 0.2),
+    0 8px 18px rgba(79, 70, 229, 0.2);
+}
+
+.mark svg {
+  width: 21px;
+  height: 21px;
+}
+
+.brand-text h1 {
+  font-size: 16px;
+  letter-spacing: -0.03em;
+  background: linear-gradient(100deg, #111c3b 20%, #4338ca 72%, #6d28d9);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.brand-text p {
+  margin-top: 1px;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+}
+
+.summary {
+  padding: 5px 10px;
+  border: 1px solid rgba(224, 229, 244, 0.9);
+  border-radius: var(--radius-pill);
+  background: rgba(247, 249, 255, 0.7);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: background var(--fast), border-color var(--fast);
+}
+
+.summary:empty {
+  display: none;
+}
+
+/* Custom window buttons replace the stock Windows title bar. */
+.window-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  margin-left: 2px;
+  padding-left: 11px;
+  border-left: 1px solid rgba(210, 218, 237, 0.9);
+}
+
+.window-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 39px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: #5b6884;
+  transition:
+    background var(--fast),
+    border-color var(--fast),
+    color var(--fast),
+    transform 90ms var(--ease),
+    box-shadow var(--fast);
+}
+
+.window-btn svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.window-btn .icon-restore {
+  display: none;
+}
+
+.window-btn.is-maximized .icon-max {
+  display: none;
+}
+
+.window-btn.is-maximized .icon-restore {
+  display: block;
+}
+
+.window-btn:hover {
+  border-color: rgba(216, 223, 241, 0.9);
+  background: rgba(241, 245, 255, 0.95);
+  color: var(--ink);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.06);
+  transform: translateY(-1px);
+}
+
+.window-btn:active {
+  transform: translateY(0) scale(0.9);
+  box-shadow: none;
+}
+
+.window-close:hover {
+  border-color: rgba(244, 180, 184, 0.9);
+  background: #fff0f0;
+  color: var(--err-strong);
+}
+
+.window-close:active {
+  background: #ffe4e4;
+}
+
+/* ---------------------------------------------------------- tactile buttons */
+
+.btn {
+  height: 40px;
+  padding: 0 17px;
+  border-radius: 12px;
+  overflow: hidden;
+  isolation: isolate;
+  transition:
+    background var(--fast),
+    border-color var(--fast),
+    color var(--fast),
+    box-shadow var(--base),
+    transform 100ms var(--ease);
+}
+
+.btn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(115deg, transparent 18%, rgba(255, 255, 255, 0.34) 48%, transparent 78%);
+  opacity: 0;
+  transform: translateX(-120%);
+  transition: transform 480ms var(--spring), opacity var(--base);
+  pointer-events: none;
+}
+
+.btn:hover {
+  transform: translateY(-2px);
+}
+
+.btn:hover::before {
+  opacity: 1;
+  transform: translateX(120%);
+}
+
+.btn:active {
+  transform: translateY(0) scale(0.965);
+  transition-duration: 60ms;
+}
+
+.btn-primary {
+  border-color: rgba(67, 56, 202, 0.5);
+  background: linear-gradient(135deg, #4f46e5 0%, #5b54ea 46%, #7c3aed 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 7px 18px rgba(79, 70, 229, 0.3);
+}
+
+.btn-primary:hover {
+  background: linear-gradient(135deg, #4338ca 0%, #4f46e5 44%, #6d28d9 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    0 12px 28px rgba(79, 70, 229, 0.4);
+}
+
+.btn-primary:active {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 3px 9px rgba(79, 70, 229, 0.25);
+}
+
+.btn-ghost {
+  border-color: rgba(211, 219, 237, 0.95);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(250, 252, 255, 0.82));
+  box-shadow: inset 0 1px 0 #fff, 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.btn-ghost:hover {
+  border-color: #bfc9e5;
+  background: #fff;
+  color: var(--accent-strong);
+  box-shadow: 0 8px 18px rgba(79, 70, 229, 0.1);
+}
+
+.btn-sm {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 12.5px;
+}
+
+.btn .plus {
+  transition: transform var(--base), background var(--base);
+}
+
+.btn-primary:hover .plus {
+  transform: rotate(90deg) scale(1.08);
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.icon-btn {
+  border-radius: 11px;
+  transition:
+    background var(--fast),
+    border-color var(--fast),
+    color var(--fast),
+    transform 100ms var(--ease),
+    box-shadow var(--fast);
+}
+
+.icon-btn:hover {
+  background: #fff;
+  border-color: var(--accent-line);
+  color: var(--accent-strong);
+  box-shadow: 0 6px 16px rgba(79, 70, 229, 0.1);
+  transform: translateY(-1px);
+}
+
+.icon-btn:active {
+  transform: scale(0.92);
+}
+
+.link-btn {
+  position: relative;
+  transition: color var(--fast), transform 100ms var(--ease);
+}
+
+.link-btn:hover {
+  transform: translateY(-1px);
+  text-decoration: none;
+}
+
+.link-btn::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -2px;
+  height: 1px;
+  border-radius: 2px;
+  background: currentColor;
+  opacity: 0.28;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform var(--base);
+}
+
+.link-btn:hover::after {
+  transform: scaleX(1);
+}
+
+.link-btn:active {
+  transform: scale(0.97);
+}
+
+/* -------------------------------------------------------------- surfaces */
+
+.row {
+  border-radius: 18px;
+  border-color: rgba(225, 230, 243, 0.95);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(253, 254, 255, 0.93));
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.035),
+    0 7px 22px rgba(15, 23, 42, 0.045);
+  transition:
+    box-shadow 260ms var(--spring),
+    border-color var(--base),
+    transform 260ms var(--spring),
+    background var(--base);
+}
+
+.row:hover {
+  border-color: rgba(200, 209, 235, 0.98);
+  background: #fff;
+  box-shadow:
+    0 2px 4px rgba(15, 23, 42, 0.04),
+    0 16px 34px rgba(47, 56, 100, 0.11);
+  transform: translateY(-2px);
+}
+
+.row::before {
+  height: 2px;
+  border-radius: 18px 18px 0 0;
+  background: linear-gradient(90deg, transparent, rgba(99, 102, 241, 0.55), rgba(14, 165, 233, 0.35), transparent);
+}
+
+.row-name:hover {
+  text-decoration: none;
+}
+
+.row-name span:first-child {
+  transition: color var(--fast);
+}
+
+.row-name:hover span:first-child {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.row-preview {
+  transition: color var(--fast), opacity var(--fast);
+}
+
+.row-interval,
+.field input[type="text"],
+.field input[type="number"],
+.field select,
+.field textarea {
+  border-color: rgba(211, 219, 237, 0.98);
+  background: linear-gradient(180deg, #fff, #fbfcff);
+  transition:
+    border-color var(--fast),
+    box-shadow var(--base),
+    background var(--fast),
+    transform 160ms var(--ease);
+}
+
+.row-interval:hover,
+.field input[type="text"]:hover,
+.field input[type="number"]:hover,
+.field select:hover,
+.field textarea:hover {
+  border-color: #bfc9e1;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.04);
+}
+
+.field input[type="text"]:focus,
+.field input[type="number"]:focus,
+.field select:focus,
+.field textarea:focus,
+.row-interval:focus {
+  border-color: var(--accent);
+  background: #fff;
+  box-shadow: 0 0 0 4px rgba(79, 70, 229, 0.12), 0 4px 12px rgba(79, 70, 229, 0.08);
+}
+
+.check {
+  border-color: rgba(226, 231, 243, 0.98);
+  background: linear-gradient(180deg, #fcfdff, #f8faff);
+  transition:
+    border-color var(--base),
+    background var(--base),
+    transform 180ms var(--spring),
+    box-shadow var(--base);
+}
+
+.check:hover {
+  border-color: #ccd5ee;
+  background: #fff;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.045);
+  transform: translateY(-1px);
+}
+
+.check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.switch .track {
+  transition: background 220ms var(--spring-soft), box-shadow var(--base);
+}
+
+.switch input:active + .track::after {
+  left: 1px;
+  width: 20px;
+}
+
+.switch input:checked:active + .track::after {
+  left: -1px;
+  transform: translateX(16px);
+}
+
+/* --------------------------------------------------------------- layout */
+
+.content {
+  animation: dw-page-in 520ms var(--spring) both;
+}
+
+@media (max-width: 1050px) {
+  .summary {
+    display: none;
+  }
+}
+
+@media (max-width: 880px) {
+  :root {
+    --chrome-h: 62px;
+  }
+
+  .topbar {
+    padding: 9px 10px 9px 16px;
+    gap: 10px;
+  }
+
+  .brand-text p {
+    display: none;
+  }
+
+  .brand-text h1 {
+    font-size: 15px;
+  }
+
+  .mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+  }
+
+  .window-controls {
+    padding-left: 7px;
+  }
+
+  .window-btn {
+    width: 35px;
+    height: 30px;
+  }
+}

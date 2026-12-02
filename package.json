@@ -1,0 +1,30 @@
+{
+  "name": "driftwatch",
+  "productName": "Driftwatch",
+  "version": "1.0.0",
+  "description": "Desktop web page change monitor with selector tracking, schedules, version history and notifications",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/diff.test.js && node test/store.test.js && node test/normalize.test.js && node test/changes.test.js && node test/window-shape.test.js",
+    "smoke": "electron test/smoke.js",
+    "test:ui": "electron test/renderer-check.js",
+    "test:tray": "electron test/tray-check.js",
+    "test:app": "electron test/app-behavior.js",
+    "test:picker": "electron test/picker-check.js",
+    "test:picker-multi": "electron test/picker-multi-check.js",
+    "test:picker-studio": "electron test/picker-studio-check.js",
+    "test:history-app": "electron test/history-app-check.js",
+    "test:capture": "electron test/capture-check.js",
+    "test:images": "electron test/images-check.js",
+    "tray:icon": "node scripts/make-tray-icon.js",
+    "verify": "npm test && npm run smoke && npm run test:ui && npm run test:tray && npm run test:app && npm run test:picker && npm run test:picker-multi && npm run test:picker-studio && npm run test:history-app && npm run test:capture && npm run test:images",
+    "build": "electron-packager . Driftwatch --platform=win32 --arch=x64 --out=dist --overwrite --prune --ignore=\"^/(dist|test|scripts|\\.freebuff)\""
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.5.0"
+  }
+}

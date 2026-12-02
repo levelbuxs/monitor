@@ -1,0 +1,241 @@
+/* Driftwatch motion layer.
+   Dialog entrances/exits, tactile tab and list interactions, and the small
+   page entrance. Loaded after styles.css and chrome.css. */
+
+/* --------------------------------------------------------------- dialogs */
+
+.overlay {
+  background:
+    radial-gradient(700px 360px at 50% 0%, rgba(99, 102, 241, 0.14), transparent 70%),
+    rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(9px) saturate(125%);
+  transition: opacity 200ms var(--ease);
+}
+
+.overlay.is-closing {
+  opacity: 0;
+}
+
+.modal {
+  position: relative;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  border-radius: 24px;
+  box-shadow:
+    0 36px 100px rgba(15, 23, 42, 0.34),
+    0 8px 28px rgba(15, 23, 42, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  transform: translateY(18px) scale(0.97);
+  opacity: 0;
+  transition:
+    transform 340ms var(--spring),
+    opacity 190ms var(--ease),
+    box-shadow var(--base);
+  will-change: transform, opacity;
+}
+
+.overlay.in .modal {
+  transform: translateY(0) scale(1);
+  opacity: 1;
+}
+
+.overlay.is-closing .modal {
+  transform: translateY(10px) scale(0.985);
+  opacity: 0;
+  transition:
+    transform 180ms var(--ease),
+    opacity 160ms var(--ease);
+}
+
+.modal::before {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 24px;
+  right: 24px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(99, 102, 241, 0.42), rgba(14, 165, 233, 0.24), transparent);
+  pointer-events: none;
+}
+
+.modal-head {
+  padding: 20px 22px 17px;
+  background:
+    radial-gradient(500px 100px at 10% 0, rgba(99, 102, 241, 0.08), transparent 70%),
+    linear-gradient(180deg, #fff, #fcfdff);
+}
+
+.modal-head h2 {
+  font-size: 19px;
+  letter-spacing: -0.03em;
+}
+
+.modal-head .sub {
+  margin-top: 5px;
+  font-size: 12px;
+}
+
+.modal-foot {
+  background: linear-gradient(180deg, #fff, #fbfcff);
+}
+
+.form > .field {
+  animation: dw-field-in 360ms var(--spring) both;
+}
+
+.form > .field:nth-child(2) {
+  animation-delay: 25ms;
+}
+.form > .field:nth-child(3) {
+  animation-delay: 50ms;
+}
+.form > .field:nth-child(4) {
+  animation-delay: 75ms;
+}
+.form > .field:nth-child(5) {
+  animation-delay: 100ms;
+}
+.form > .field:nth-child(6) {
+  animation-delay: 125ms;
+}
+.form > .field:nth-child(n + 7) {
+  animation-delay: 150ms;
+}
+
+.history-modal {
+  border-radius: 24px;
+}
+
+.pane-enter {
+  animation: dw-pane-in 280ms var(--spring) both;
+}
+
+/* ------------------------------------------------------------ view tabs */
+
+.view-tabs {
+  padding: 4px;
+  border-color: rgba(222, 228, 242, 0.95);
+  border-radius: 12px;
+  background: rgba(243, 246, 253, 0.9);
+}
+
+.tab {
+  height: 29px;
+  border-radius: 8px;
+  transition:
+    background var(--base),
+    color var(--fast),
+    box-shadow var(--base),
+    transform 140ms var(--ease);
+}
+
+.tab:hover {
+  background: rgba(255, 255, 255, 0.7);
+  transform: translateY(-1px);
+}
+
+.tab:active {
+  transform: scale(0.96);
+}
+
+.tab.is-active {
+  box-shadow:
+    0 2px 7px rgba(15, 23, 42, 0.1),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.9);
+}
+
+/* ---------------------------------------------------------- snapshot rail */
+
+.version {
+  transition:
+    background var(--fast),
+    border-color var(--base),
+    box-shadow var(--base),
+    transform 180ms var(--spring);
+}
+
+.version:hover {
+  background: rgba(255, 255, 255, 0.82);
+  transform: translateX(2px);
+}
+
+.version.is-active {
+  box-shadow:
+    0 6px 18px rgba(79, 70, 229, 0.12),
+    inset 0 0 0 1px rgba(207, 215, 255, 0.4);
+}
+
+.snap-btn:hover:not(:disabled) {
+  box-shadow: 0 7px 16px rgba(79, 70, 229, 0.14);
+}
+
+.snap-btn:active:not(:disabled) {
+  transform: scale(0.9);
+}
+
+.sample {
+  transition:
+    border-color var(--base),
+    color var(--fast),
+    background var(--fast),
+    transform 160ms var(--spring),
+    box-shadow var(--base);
+}
+
+.sample:hover {
+  transform: translateY(-2px);
+}
+
+.sample:active {
+  transform: translateY(0) scale(0.97);
+}
+
+.gear-btn:hover {
+  transform: translateY(-2px) rotate(8deg);
+}
+
+.gear-btn:active {
+  transform: translateY(0) scale(0.93);
+}
+
+/* ------------------------------------------------------------- keyframes */
+
+@keyframes dw-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes dw-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes dw-field-in {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay.is-closing .modal,
+  .overlay .modal {
+    transform: none;
+  }
+}

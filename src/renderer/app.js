@@ -1,0 +1,1305 @@
+/* Driftwatch renderer: watchlist rows, add/edit form, page-copy history. */
+
+// `window.api` is a global binding created by contextBridge, so the local
+// reference gets a different name to avoid a redeclaration SyntaxError.
+const bridge = window.api;
+
+const els = {
+  list: document.getElementById('list'),
+  empty: document.getElementById('empty'),
+  summary: document.getElementById('summary'),
+  addBtn: document.getElementById('addBtn'),
+  settingsBtn: document.getElementById('settingsBtn'),
+  modalRoot: document.getElementById('modalRoot'),
+  banner: document.getElementById('pausedBanner'),
+  resumeAll: document.getElementById('resumeAllBtn'),
+  winMin: document.getElementById('winMin'),
+  winMax: document.getElementById('winMax'),
+  winClose: document.getElementById('winClose'),
+};
+
+let state = { monitors: [], checking: [] };
+let activeOverlay = null;
+let historyRefresh = null;
+
+const INTERVALS = [
+  { v: 10, s: '10s', l: '10 seconds' },
+  { v: 30, s: '30s', l: '30 seconds' },
+  { v: 60, s: '1m', l: '1 minute' },
+  { v: 300, s: '5m', l: '5 minutes' },
+  { v: 900, s: '15m', l: '15 minutes' },
+  { v: 1800, s: '30m', l: '30 minutes' },
+  { v: 3600, s: '1h', l: '1 hour' },
+  { v: 21600, s: '6h', l: '6 hours' },
+  { v: 43200, s: '12h', l: '12 hours' },
+  { v: 86400, s: '1d', l: '1 day' },
+];
+
+/* ---------------------------------------------------------------- helpers */
+
+function esc(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtInterval(sec) {
+  const n = Number(sec) || 0;
+  if (n < 60) return n + ' sec';
+  if (n < 3600) return Math.round(n / 60) + ' min';
+  if (n < 86400) return Math.round(n / 3600) + ' h';
+  return Math.round(n / 86400) + ' d';
+}
+
+function fmtRel(ts) {
+  if (!ts) return 'never';
+  const diff = Date.now() - ts;
+  if (diff < 5000) return 'just now';
+  if (diff < 60000) return Math.round(diff / 1000) + 's ago';
+  if (diff < 3600000) return Math.round(diff / 60000) + ' min ago';
+  if (diff < 86400000) return Math.round(diff / 3600000) + ' h ago';
+  return Math.round(diff / 86400000) + ' d ago';
+}
+
+function fmtNext(ts) {
+  if (!ts) return 'paused';
+  const diff = ts - Date.now();
+  if (diff <= 0) return 'checking soon';
+  if (diff < 60000) return 'next in ' + Math.ceil(diff / 1000) + 's';
+  if (diff < 3600000) return 'next in ' + Math.ceil(diff / 60000) + ' min';
+  return 'next in ' + Math.ceil(diff / 3600000) + ' h';
+}
+
+function fmtDateTime(ts) {
+  if (!ts) return '—';
+  return new Date(ts).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function prettyUrl(url) {
+  return String(url || '')
+    .replace(/^https?:\/\//, '')
+    .replace(/\/$/, '');
+}
+
+function shorten(text, length) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  return clean.length > length ? clean.slice(0, length - 1) + '…' : clean;
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function button(label, className, onClick) {
+  const node = el('button', className, label);
+  node.type = 'button';
+  node.addEventListener('click', onClick);
+  return node;
+}
+
+function statusLabel(monitor, checking) {
+  if (checking) return 'Checking…';
+  if (monitor.paused) return 'Paused';
+  if (monitor.status === 'error') return 'Error';
+  if (monitor.status === 'changed') return 'Changed';
+  if (!monitor.current) return 'Waiting';
+  return 'Up to date';
+}
+
+function buildIntervalSelect(monitor, useFullLabels) {
+  const select = document.createElement('select');
+  const known = INTERVALS.some((option) => option.v === monitor.intervalSec);
+  const options = INTERVALS.slice();
+  if (!known) options.push({ v: monitor.intervalSec, s: fmtInterval(monitor.intervalSec), l: fmtInterval(monitor.intervalSec) });
+
+  options.forEach((option) => {
+    const node = document.createElement('option');
+    node.value = String(option.v);
+    node.textContent = useFullLabels ? option.l : 'every ' + option.s;
+    if (option.v === monitor.intervalSec) node.selected = true;
+    select.append(node);
+  });
+
+  return select;
+}
+
+/* ------------------------------------------------------- additions-only diff */
+
+// Ops for the changes view: removals are dropped unless explicitly asked for.
+function changeOps(before, after, includeRemoved) {
+  const ops = window.DiffText.diffWords(before, after);
+  return includeRemoved ? ops : ops.filter((op) => op.t !== 'del');
+}
+
+/* ------------------------------------------------------------- page copy */
+
+function blockKey(node) {
+  return String(node.textContent || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
+// A single container around several blocks (body > grid > cards) is unpacked
+// one level, so each card is diffed on its own.
+function expandBlockContainer(container) {
+  const children = Array.from(container.children);
+  return children.length === 1 && children[0].children.length > 1 ? Array.from(children[0].children) : children;
+}
+
+function htmlBlocks(html) {
+  const source = String(html || '');
+  if (!source.trim()) return { root: null, blocks: [] };
+
+  const doc = new DOMParser().parseFromString('<div id="dw-root">' + source + '</div>', 'text/html');
+  const root = doc.getElementById('dw-root');
+  if (!root) return { root: null, blocks: [] };
+
+  // A selected part is a presentation wrapper from the extractor. Diff the
+  // blocks inside it, not the part as one giant block, or every new card would
+  // green the whole section instead of just itself.
+  const parts = Array.from(root.children).filter(
+    (child) => child.classList && child.classList.contains('dw-part')
+  );
+
+  if (parts.length && parts.length === root.children.length) {
+    const blocks = [];
+    parts.forEach((part) => blocks.push(...expandBlockContainer(part)));
+    return { root, blocks, parts };
+  }
+
+  return { root, blocks: expandBlockContainer(root) };
+}
+
+function versionBlocks(version) {
+  if (!version) return [];
+  const parsed = htmlBlocks(version.html);
+  if (parsed.blocks.length) return parsed.blocks;
+
+  const holder = document.createElement('div');
+  String(version.text || '')
+    .split('\n')
+    .forEach((line) => holder.appendChild(el('div', null, line)));
+  return Array.from(holder.children);
+}
+
+function firstToken(text) {
+  const match = String(text || '').trim().toLowerCase().match(/[a-z0-9]+/);
+  return match ? match[0] : '';
+}
+
+// A card whose price changed keeps almost all of its opening text; a different
+// product that merely shares a brand word does not. Both the shared length and
+// the shared proportion must be convincing, so "Widget D $7" is not mistaken
+// for "Widget C $9".
+function commonPrefixLength(a, b) {
+  const left = String(a || '').toLowerCase();
+  const right = String(b || '').toLowerCase();
+  let index = 0;
+  while (index < left.length && index < right.length && left[index] === right[index]) index++;
+  return index;
+}
+
+function bestMatch(text, candidates) {
+  const token = firstToken(text);
+  let best = null;
+  let bestScore = 0;
+  let examined = 0;
+
+  for (const entry of candidates) {
+    if (examined >= 12) break;
+    if (!entry.text || firstToken(entry.text) !== token) continue;
+    examined++;
+
+    const shared = commonPrefixLength(entry.text, text);
+    const longest = Math.max(entry.text.length, text.length) || 1;
+    const score = shared / longest;
+
+    if (shared >= 8 && score >= 0.75 && score > bestScore) {
+      bestScore = score;
+      best = entry;
+    }
+  }
+
+  return best;
+}
+
+// Wrap only the newly added words inside a block instead of greening the whole
+// card, when the same block existed before with different text.
+function markWordAdditions(block, previousText) {
+  const currentText = block.textContent || '';
+  const ops = window.DiffText.diffWords(String(previousText || ''), currentText);
+  const ranges = [];
+  let offset = 0;
+
+  ops.forEach((op) => {
+    if (op.t === 'del') return;
+    if (op.t === 'ins' && op.v.trim()) ranges.push([offset, offset + op.v.length]);
+    offset += op.v.length;
+  });
+
+  if (!ranges.length) return false;
+
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, null);
+  const nodes = [];
+  let position = 0;
+  let node;
+  while ((node = walker.nextNode())) {
+    const length = node.nodeValue.length;
+    nodes.push({ node, start: position, end: position + length });
+    position += length;
+  }
+
+  let marked = false;
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    const [from, to] = ranges[i];
+    for (const entry of nodes) {
+      const sliceFrom = Math.max(from, entry.start);
+      const sliceTo = Math.min(to, entry.end);
+      if (sliceFrom >= sliceTo) continue;
+      try {
+        const range = document.createRange();
+        range.setStart(entry.node, sliceFrom - entry.start);
+        range.setEnd(entry.node, sliceTo - entry.start);
+        const span = document.createElement('span');
+        span.setAttribute('data-dw', 'word');
+        range.surroundContents(span);
+        marked = true;
+      } catch (_) {
+        /* selection crossed elements; leave that bit unmarked */
+      }
+    }
+  }
+
+  return marked;
+}
+
+const COPY_STYLES = `
+  <style>
+    body { margin: 0; padding: 16px 18px; background: #fff; color: #0f172a;
+      font: 13px/1.55 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+    a { color: #2563eb; text-decoration: none; cursor: pointer; }
+    a:hover { text-decoration: underline; }
+    img { max-width: 100%; height: auto; }
+    h1, h2, h3, h4 { margin: 0 0 6px; line-height: 1.3; }
+    p { margin: 0 0 6px; }
+    ul, ol { margin: 0 0 6px; padding-left: 18px; }
+    table { border-collapse: collapse; max-width: 100%; }
+    td, th { padding: 2px 6px; }
+    [data-dw="new"] { outline: 2px solid #10b981; outline-offset: 2px; border-radius: 5px;
+      background: rgba(16, 185, 129, 0.12); }
+    [data-dw="word"] { border-radius: 2px; background: rgba(16, 185, 129, 0.24);
+      box-shadow: inset 0 -2px 0 #10b981; }
+    .dw-part + .dw-part { margin-top: 12px; padding-top: 12px; border-top: 1px dashed #e2e8f0; }
+    .dw-part[data-part]::before { content: attr(data-part); display: block; margin: 0 0 6px;
+      font: 600 10px/1.4 "Segoe UI", sans-serif; color: #64748b; letter-spacing: 0.06em;
+      text-transform: uppercase; }
+    /* A selector can match a long list of inline headlines (a search page).
+       Each matched element is a direct child of .dw-part, so give every one
+       its own row; otherwise they all run together on a single line. */
+    .dw-part > * { display: block; }
+    .dw-part > * + * { margin-top: 9px; padding-top: 9px; border-top: 1px dashed #eef2f8; }
+    .dw-part > a, .dw-part > span, .dw-part > p { overflow-wrap: anywhere; }
+  </style>
+`;
+
+// Renders the stored markup of the selected content, with blocks that are new
+// since the previous version outlined in green.
+function buildPageCopy(monitor, current, older) {
+  const parsed = htmlBlocks(current && current.html);
+  const previousKeys = new Set();
+  const previousBlocks = versionBlocks(older).map((block) => ({
+    block,
+    text: String(block.textContent || ''),
+  }));
+  previousBlocks.forEach((entry) => {
+    const key = blockKey(entry.block);
+    if (key) previousKeys.add(key);
+  });
+
+  let body = '';
+
+  if (parsed.blocks.length) {
+    parsed.blocks.forEach((block) => {
+      const key = blockKey(block);
+      if (!key) return;
+      if (!previousKeys.size || previousKeys.has(key)) return;
+
+      const match = bestMatch(String(block.textContent || ''), previousBlocks);
+      if (match) {
+        // Same block, changed content: highlight only the added words. If the
+        // block only lost text, nothing is highlighted (additions only).
+        markWordAdditions(block, match.text);
+        return;
+      }
+      block.setAttribute('data-dw', 'new');
+    });
+    body = parsed.root.innerHTML;
+  } else if (current) {
+    body = '<div style="white-space:pre-wrap">' + esc(current.text || '') + '</div>';
+  }
+
+  const base = monitor.url ? '<base href="' + esc(monitor.url) + '" target="_blank">' : '<base target="_blank">';
+  return (
+    '<!doctype html><html><head><meta charset="utf-8">' +
+    base +
+    COPY_STYLES +
+    '</head><body>' +
+    (body || '<p style="color:#94a3b8">This version has no page copy saved.</p>') +
+    '</body></html>'
+  );
+}
+
+/* ---------------------------------------------------------------- watchlist */
+
+function render() {
+  const monitors = state.monitors || [];
+  els.banner.hidden = !state.pausedAll;
+  els.empty.hidden = monitors.length > 0;
+  els.list.hidden = monitors.length === 0;
+  els.list.replaceChildren(...monitors.map(monitorRow));
+
+  const totalChanges = monitors.reduce((sum, m) => sum + (m.changes || 0), 0);
+  const running = monitors.filter((m) => !m.paused).length;
+  els.summary.textContent =
+    monitors.length === 0
+      ? ''
+      : monitors.length + (monitors.length === 1 ? ' monitor' : ' monitors') +
+        ' · ' + running + ' on' + ' · ' + totalChanges + (totalChanges === 1 ? ' change' : ' changes') + ' recorded';
+}
+
+function addedItems(monitor) {
+  const previousItems = (monitor.versions && monitor.versions[0] && monitor.versions[0].items) || [];
+  const currentItems = (monitor.current && monitor.current.items) || [];
+  const known = new Set(previousItems.map((entry) => entry && entry.key));
+  return currentItems.filter((entry) => entry && !known.has(entry.key));
+}
+
+function changedItems(monitor) {
+  const currentItems = (monitor.current && monitor.current.items) || [];
+  const previousItems = (monitor.versions && monitor.versions[0] && monitor.versions[0].items) || [];
+  const before = new Map(previousItems.map((entry) => [entry && entry.key, entry]));
+
+  return currentItems
+    .map((item) => {
+      const old = item && before.get(item.key);
+      if (!old) return null;
+      const price = String(item.price || '').trim();
+      const oldPrice = String(old.price || '').trim();
+      return price && oldPrice && price !== oldPrice
+        ? { title: item.title, price: price, oldPrice: oldPrice }
+        : null;
+    })
+    .filter(Boolean);
+}
+
+function additionsBetween(previous, current) {
+  const ops = window.DiffText.diffWords(String(previous || '').slice(0, 4000), String(current || '').slice(0, 4000));
+  return ops
+    .filter((op) => op.t === 'ins')
+    .map((op) => op.v.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+// Additions per labelled part, so the row can say which section changed instead
+// of showing one anonymous word diff.
+function partAdditions(monitor) {
+  const parts = (monitor.current && monitor.current.parts) || [];
+  if (parts.length < 2 || !parts.some((part) => part && part.label)) return [];
+
+  const previous = (monitor.versions && monitor.versions[0] && monitor.versions[0].parts) || [];
+  return parts
+    .map((part, index) => {
+      if (!part) return null;
+      const old =
+        previous.find((entry) => entry && entry.label === part.label) ||
+        (previous.length === parts.length ? previous[index] : null);
+      const added = old ? additionsBetween(old.text, part.text) : String(part.text || '');
+      return added ? { label: part.label, added: added } : null;
+    })
+    .filter(Boolean);
+}
+
+function previewDiff(monitor, node) {
+  if (monitor.status === 'error' && monitor.lastError) {
+    node.classList.add('is-error');
+    node.textContent = monitor.lastError;
+    return;
+  }
+  if (!monitor.current) {
+    node.classList.add('is-muted');
+    node.textContent = (state.checking || []).includes(monitor.id) ? 'Reading this page…' : 'Waiting for the first check…';
+    return;
+  }
+
+  // Versions from before the selection was edited describe something else and
+  // must not be diffed against the new subject.
+  const previousVersion =
+    monitor.versions && monitor.versions[0] && (!monitor.rebasedAt || monitor.versions[0].at >= monitor.rebasedAt)
+      ? monitor.versions[0]
+      : null;
+
+  if (!previousVersion) {
+    if (monitor.rebasedAt) node.classList.add('is-muted');
+    node.textContent = shorten(monitor.current.text, 260) || 'Waiting for the first check…';
+    return;
+  }
+
+  if (monitor.watchMode === 'items') {
+    const added = addedItems(monitor);
+    if (added.length) {
+      added.slice(0, 2).forEach((entry) => {
+        const line = el('div', 'item-line');
+        line.append(
+          el('span', 'item-tag', 'NEW'),
+          el('span', null, shorten(entry.title, 90) + (entry.price ? ' — ' + entry.price : ''))
+        );
+        node.append(line);
+      });
+      if (added.length > 2) node.append(el('div', 'item-more', '+' + (added.length - 2) + ' more new'));
+      return;
+    }
+
+    const moved = changedItems(monitor);
+    if (moved.length) {
+      moved.slice(0, 2).forEach((entry) => {
+        const line = el('div', 'item-line');
+        line.append(
+          el('span', 'item-tag changed', 'PRICE'),
+          el('span', null, shorten(entry.title, 80) + ' — ' + entry.price + ' (was ' + entry.oldPrice + ')')
+        );
+        node.append(line);
+      });
+      if (moved.length > 2) node.append(el('div', 'item-more', '+' + (moved.length - 2) + ' more changed'));
+      return;
+    }
+  }
+
+  const attributed = partAdditions(monitor);
+  if (attributed.length) {
+    attributed.slice(0, 3).forEach((entry) => {
+      const line = el('div', 'item-line');
+      line.append(el('span', 'part-tag', entry.label || 'Part'), el('span', 'add', shorten(entry.added, 140)));
+      node.append(line);
+    });
+    return;
+  }
+
+  const previous = previousVersion.text;
+  const ops = window.DiffText.diffWords(previous.slice(0, 4000), monitor.current.text.slice(0, 4000));
+  let shown = 0;
+
+  ops.forEach((op) => {
+    if (op.t === 'del') return; // additions only
+    if (op.t === 'ins') {
+      const chunk = op.v.replace(/\s+/g, ' ').trim();
+      if (!chunk) return;
+      node.append(el('span', 'add', chunk), document.createTextNode(' '));
+      shown++;
+      return;
+    }
+    const text = op.v.replace(/\s+/g, ' ');
+    if (text.trim()) {
+      node.append(document.createTextNode(text.length > 240 ? text.slice(0, 240) + '…' : text));
+      shown++;
+    }
+  });
+
+  if (!shown) node.textContent = shorten(monitor.current.text, 160);
+}
+
+function monitorRow(monitor) {
+  const checking = (state.checking || []).includes(monitor.id);
+  const status = checking ? 'checking' : monitor.paused ? 'paused' : monitor.status || 'pending';
+
+  const row = el('article', 'row');
+  row.dataset.status = status;
+
+  const toggleWrap = el('label', 'switch');
+  toggleWrap.title = monitor.paused ? 'Turn monitoring on' : 'Turn monitoring off';
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.checked = !monitor.paused;
+  toggle.setAttribute('aria-label', 'Monitor ' + monitor.name);
+  toggle.addEventListener('change', () => bridge.updateMonitor(monitor.id, { paused: !toggle.checked }));
+  toggleWrap.append(toggle, el('span', 'track'));
+
+  const main = el('div', 'row-main');
+
+  const name = el('button', 'row-name');
+  name.type = 'button';
+  name.title = 'Open ' + monitor.url;
+  name.append(el('span', null, monitor.name || 'Untitled monitor'), el('span', 'ext', '↗'));
+  name.addEventListener('click', () => bridge.openExternal(monitor.url));
+
+  const preview = el('div', 'row-preview');
+  preview.title = 'Open the change history';
+  previewDiff(monitor, preview);
+  preview.addEventListener('click', () => openHistory(monitor.id));
+
+  const meta = el('div', 'row-meta');
+  meta.append(el('span', 'host', prettyUrl(monitor.url)));
+  if (monitor.selector) {
+    const selector = el('code', 'selector', monitor.selector);
+    selector.title = monitor.watchMode === 'items' ? 'Each match is one item' : 'Watching only this CSS selector';
+    meta.append(selector);
+  }
+  if (monitor.watchMode === 'items') {
+    meta.append(el('span', 'filter-chip', 'items'));
+  }
+  if (monitor.watchMode !== 'items' && monitor.extraSelectors && monitor.extraSelectors.length) {
+    const chip = el('span', 'changes-chip parts-chip', '+' + monitor.extraSelectors.length + ' more part' + (monitor.extraSelectors.length === 1 ? '' : 's'));
+    chip.title = 'Also watching: ' + monitor.extraSelectors.join(', ');
+    meta.append(chip);
+  }
+  if (monitor.excludeSelectors && monitor.excludeSelectors.length) {
+    const chip = el('span', 'ignore-chip', monitor.excludeSelectors.length + ' excluded');
+    chip.title = 'Never watched: ' + monitor.excludeSelectors.join(', ');
+    meta.append(chip);
+  }
+  const checked = el('span', null, monitor.lastCheckAt ? 'checked ' + fmtRel(monitor.lastCheckAt) : 'not checked yet');
+  checked.dataset.rel = String(monitor.lastCheckAt || '');
+  meta.append(checked);
+  if (!monitor.paused) {
+    const next = el('span', null, fmtNext(monitor.nextCheckAt));
+    next.dataset.next = String(monitor.nextCheckAt || '');
+    meta.append(next);
+  }
+  if (monitor.changes > 0) {
+    meta.append(el('span', 'changes-chip', monitor.changes + (monitor.changes === 1 ? ' change' : ' changes')));
+  }
+  if (monitor.ignoreWords && monitor.ignoreWords.length) {
+    const chip = el('span', 'ignore-chip', 'ignoring ' + monitor.ignoreWords.length);
+    chip.title = 'Ignored: ' + monitor.ignoreWords.join(', ');
+    meta.append(chip);
+  }
+
+  const conditions = monitor.conditions || {};
+  const hasRules =
+    (conditions.words && conditions.words.length) ||
+    String(conditions.pattern || '').trim() ||
+    Number(conditions.minAddedChars) > 0;
+  if (hasRules) {
+    const chip = el('span', 'filter-chip', 'alert rules');
+    chip.title = 'Only notifies when the added text matches these rules';
+    meta.append(chip);
+  }
+
+  main.append(name, preview, meta);
+
+  const side = el('div', 'row-side');
+  const interval = buildIntervalSelect(monitor, false);
+  interval.className = 'row-interval';
+  interval.title = 'How often to check this page';
+  interval.addEventListener('change', () => bridge.updateMonitor(monitor.id, { intervalSec: Number(interval.value) }));
+
+  const badge = el('span', 'badge ' + status, statusLabel(monitor, checking));
+
+  const actions = el('div', 'row-actions');
+  actions.append(
+    button('History', 'link-btn', () => openHistory(monitor.id)),
+    button('Edit', 'link-btn', () => window.DriftwatchForm.open(monitor)),
+    button('Delete', 'link-btn danger', () => deleteMonitor(monitor))
+  );
+
+  side.append(interval, badge, actions);
+
+  row.append(toggleWrap, main, side);
+  return row;
+}
+
+function updateTimes() {
+  document.querySelectorAll('[data-rel]').forEach((node) => {
+    const ts = Number(node.dataset.rel);
+    if (ts) node.textContent = 'checked ' + fmtRel(ts);
+  });
+  document.querySelectorAll('[data-next]').forEach((node) => {
+    const ts = Number(node.dataset.next);
+    if (ts) node.textContent = fmtNext(ts);
+  });
+}
+
+function deleteMonitor(monitor) {
+  const ok = window.confirm('Delete "' + monitor.name + '"? Its saved versions will be removed too.');
+  if (ok) bridge.removeMonitor(monitor.id);
+}
+
+/* ------------------------------------------------------------------- modals */
+
+function showModal(panel) {
+  closeModal();
+  // A new dialog can open while an old one is fading out. Remove the outgoing
+  // overlay at once so its click target cannot sit over the new dialog.
+  document.querySelectorAll('.overlay.is-closing').forEach((node) => node.remove());
+  const overlay = el('div', 'overlay');
+  if (panel.classList.contains('monitor-modal')) overlay.classList.add('is-monitor-form');
+  overlay.addEventListener('mousedown', (event) => {
+    if (event.target === overlay) closeModal();
+  });
+  overlay.append(panel);
+  els.modalRoot.append(overlay);
+  document.body.classList.add('modal-open');
+  activeOverlay = overlay;
+  requestAnimationFrame(() => overlay.classList.add('in'));
+}
+
+function closeModal() {
+  if (!activeOverlay) return;
+  const overlay = activeOverlay;
+  activeOverlay = null;
+  historyRefresh = null;
+  overlay.classList.remove('in');
+  overlay.classList.add('is-closing');
+  let removed = false;
+  const remove = () => {
+    if (removed) return;
+    removed = true;
+    if (overlay.isConnected) overlay.remove();
+    // Keep the page scroll-locked until the last outgoing overlay is gone. If
+    // a new dialog opened during the fade, its lock must survive this timeout.
+    if (!activeOverlay && !document.querySelector('.overlay:not(.is-closing)')) {
+      document.body.classList.remove('modal-open');
+    }
+  };
+  const onEnd = (event) => {
+    if (event.target !== overlay) return;
+    overlay.removeEventListener('transitionend', onEnd);
+    remove();
+  };
+  overlay.addEventListener('transitionend', onEnd);
+  // The fallback covers a window that is minimized or has transitions disabled.
+  setTimeout(remove, 260);
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeModal();
+});
+
+// The monitor form is its own script so it can evolve independently of the
+// watchlist. It uses these two helpers for the shared overlay and focus lock.
+window.DriftwatchUI = { open: showModal, close: closeModal };
+
+/* ----------------------------------------------------------------- settings */
+
+// Settings is opened from the top bar, so it lives at module scope (the history
+// screen's helpers are not available before a history has been opened).
+function openSettings() {
+  const panel = el('div', 'modal form-modal settings-modal');
+  const enabled = !!state.ollamaEnabled;
+
+  panel.innerHTML = `
+    <header class="modal-head">
+      <div class="modal-head-text">
+        <h2>Settings</h2>
+        <p class="sub">Optional extras, kept off until you turn them on.</p>
+      </div>
+      <button class="icon-btn" type="button" data-close title="Close">✕</button>
+    </header>
+    <div class="form">
+      <div class="settings-group">
+        <label class="check">
+          <input id="s-ollama" type="checkbox" ${enabled ? 'checked' : ''} />
+          <span><strong>AI change summaries (Ollama cloud)</strong>
+            <small>Ask glm-5.3-flash to summarize each alert and add a “Summarize with Ollama” button to the change history.</small>
+          </span>
+        </label>
+        <div class="advanced">
+          <p class="settings-note" data-note></p>
+        </div>
+      </div>
+    </div>
+    <footer class="modal-foot">
+      <span class="spacer"></span>
+      <button type="button" class="btn" data-close>Done</button>
+    </footer>
+  `;
+
+  const toggle = panel.querySelector('#s-ollama');
+  const note = panel.querySelector('[data-note]');
+
+  function drawNote() {
+    if (!toggle.checked) {
+      note.textContent = 'Off. No requests are sent to Ollama and nothing is summarized.';
+      return;
+    }
+    note.textContent = state.ollamaKey
+      ? 'On. Changes that pass your alert rules are summarized in the main process; the key stays out of the window.'
+      : 'On, but OLLAMA_API_KEY is empty in the .env file in the app folder. Add your key, then restart Driftwatch.';
+  }
+
+  toggle.addEventListener('change', async () => {
+    const result = await bridge.setOllamaEnabled(toggle.checked);
+    state = Object.assign({}, state, { ollamaEnabled: !!(result && result.enabled) });
+    drawNote();
+  });
+
+  panel.querySelectorAll('[data-close]').forEach((node) => node.addEventListener('click', closeModal));
+  drawNote();
+  showModal(panel);
+}
+
+/* ------------------------------------------------------------------ history */
+
+function openHistory(id) {
+  const original = state.monitors.find((m) => m.id === id);
+  if (!original) return;
+
+  // Archives are fetched only while this history is open (state broadcasts stay
+  // small). Keeping this state per modal means a closed dialog's slow fetch can
+  // never block or populate a later one.
+  const historySnapshots = new Map();
+  const historyTried = new Set();
+  let historyHydrating = false;
+
+  // Track the chosen copy by timestamp so new versions arriving during a check
+  // cannot silently move the reader to a different snapshot.
+  let selectedAt = null;
+  let signature = '';
+  let viewMode = 'snapshot';
+  let showRemoved = false;
+  let animatePane = false;
+  const panel = el('div', 'modal history-modal snapshot-first');
+
+  function monitorNow() {
+    return state.monitors.find((m) => m.id === id) || original;
+  }
+
+  function versionsOf(monitor) {
+    const versions = [];
+    if (monitor.current) {
+      versions.push({
+        at: monitor.current.at,
+        hash: monitor.current.hash,
+        text: monitor.current.text,
+        html: monitor.current.html,
+        snapshot: monitor.current.snapshot || '',
+        snapshotError: monitor.current.snapshotError || '',
+        snapshotTruncated: !!monitor.current.snapshotTruncated,
+        snapshotCssSkipped: !!monitor.current.snapshotCssSkipped,
+        snapshotMode: monitor.current.snapshotMode || '',
+      });
+    }
+    (monitor.versions || []).forEach((version) =>
+      versions.push({
+        at: version.at,
+        hash: version.hash,
+        text: version.text,
+        html: version.html,
+        snapshot: version.snapshot || '',
+        snapshotError: version.snapshotError || '',
+        snapshotTruncated: !!version.snapshotTruncated,
+        snapshotCssSkipped: !!version.snapshotCssSkipped,
+        snapshotMode: version.snapshotMode || '',
+      })
+    );
+    return versions;
+  }
+
+  function versionKey(version) {
+    return version ? String(version.at || '') + '|' + String(version.hash || '') : '';
+  }
+
+  function fullVersion(version) {
+    if (!version) return version;
+    const saved = historySnapshots.get(versionKey(version));
+    if (!saved) return version;
+    // Archives are fetched once, but capture errors and trim flags can change
+    // on a later check. Keep the fetched markup while taking the newest status
+    // from the lightweight state broadcast.
+    return Object.assign({}, saved, {
+      snapshotError: version.snapshotError !== undefined ? version.snapshotError : saved.snapshotError,
+      snapshotTruncated:
+        version.snapshotTruncated !== undefined ? version.snapshotTruncated : saved.snapshotTruncated,
+      snapshotCssSkipped:
+        version.snapshotCssSkipped !== undefined ? version.snapshotCssSkipped : saved.snapshotCssSkipped,
+      snapshotMode: version.snapshotMode || saved.snapshotMode,
+    });
+  }
+
+  // Fetch every stored archive for the open monitor once, and fetch again when a
+  // new copy appears while history stays open. Requests are keyed by snapshot
+  // time so a legacy text-only copy is not fetched over and over.
+  function loadHistory(monitor) {
+    if (historyHydrating || !monitor) return;
+    historyHydrating = true;
+    bridge.getHistory(monitor.id)
+      .then((result) => {
+        historyHydrating = false;
+        if (!panel.isConnected || !result || !result.ok) return;
+        const remember = (version) => {
+          if (!version) return;
+          const key = versionKey(version);
+          if (!key) return;
+          historySnapshots.set(key, version);
+          historyTried.add(key);
+        };
+        remember(result.current);
+        (result.versions || []).forEach(remember);
+        draw(true);
+      })
+      .catch(() => {
+        historyHydrating = false;
+        /* history still shows the text snapshots */
+      });
+  }
+
+  function selectedIndex(versions) {
+    if (!versions.length) return 0;
+    if (selectedAt == null) return 0;
+    const index = versions.findIndex((version) => version.at === selectedAt);
+    return index >= 0 ? index : 0;
+  }
+
+  function buildHeader(monitor) {
+    const head = el('header', 'modal-head');
+    const text = el('div', 'modal-head-text');
+    const sub = el('p', 'sub');
+    sub.textContent =
+      monitor.name +
+      ' · ' + prettyUrl(monitor.url) +
+      ' · every ' + fmtInterval(monitor.intervalSec) +
+      (monitor.ignoreWords && monitor.ignoreWords.length ? ' · ignoring ' + monitor.ignoreWords.join(', ') : '') +
+      (monitor.rebasedAt ? ' · watching changed ' + fmtRel(monitor.rebasedAt) : '');
+    const title = el('div', 'head-line');
+    const link = button('Open live page ↗', 'btn btn-ghost btn-sm', () => bridge.openExternal(monitor.url));
+    title.append(el('h2', null, 'Page history'), link);
+    text.append(title, sub);
+
+    const close = el('button', 'icon-btn', '✕');
+    close.type = 'button';
+    close.title = 'Close';
+    close.addEventListener('click', closeModal);
+    head.append(text, close);
+    return head;
+  }
+
+  function buildList(monitor, versions) {
+    const rail = el('div', 'version-rail');
+    const head = el('div', 'rail-head');
+    head.append(
+      el('strong', null, 'Snapshots'),
+      el('span', 'rail-count', versions.length + (versions.length === 1 ? ' copy' : ' copies'))
+    );
+    rail.append(head);
+
+    const textOnly = versions.filter((version) => !(fullVersion(version) || {}).html).length;
+    if (textOnly) {
+      rail.append(
+        el(
+          'p',
+          'rail-note',
+          textOnly + (textOnly === 1 ? ' older copy is text only' : ' older copies are text only') + ' — markup was trimmed to protect storage.'
+        )
+      );
+    }
+
+    const list = el('ol', 'versions');
+    const activeIndex = selectedIndex(versions);
+    versions.forEach((version, index) => {
+      const item = el('li');
+      const label = index === 0 ? 'Latest' : index === versions.length - 1 ? 'First capture' : 'Snapshot ' + (index + 1);
+      const btn = el('button', 'version' + (index === activeIndex ? ' is-active' : ''));
+      btn.type = 'button';
+      btn.append(
+        el('span', 'version-label', label),
+        el('span', 'version-time', fmtDateTime(version.at)),
+        el('span', 'version-preview', shorten(version.text, 70) || '(empty)')
+      );
+      const saved = fullVersion(version) || {};
+      if (!saved.html) btn.append(el('span', 'version-textonly', 'text only'));
+      btn.addEventListener('click', () => {
+        selectedAt = version.at;
+        draw(true);
+      });
+      item.append(btn);
+      list.append(item);
+    });
+
+    rail.append(list);
+    return rail;
+  }
+
+  function tabButton(label, mode) {
+    const node = el('button', 'tab' + (viewMode === mode ? ' is-active' : ''), label);
+    node.type = 'button';
+    node.addEventListener('click', () => {
+      if (viewMode === mode) return;
+      viewMode = mode;
+      animatePane = true;
+      draw(true);
+    });
+    return node;
+  }
+
+  function move(delta) {
+    const versions = versionsOf(monitorNow());
+    if (!versions.length) return;
+    const current = selectedIndex(versions);
+    const next = Math.max(0, Math.min(versions.length - 1, current + delta));
+    if (next === current) return;
+    selectedAt = versions[next].at;
+    draw(true);
+  }
+
+  function snapButton(label, title, enabled, onClick) {
+    const btn = el('button', 'snap-btn', label);
+    btn.type = 'button';
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    btn.disabled = !enabled;
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  function buildSnapshot(monitor, versions) {
+    const index = selectedIndex(versions);
+    const current = fullVersion(versions[index]);
+    const older = versions[index + 1] ? fullVersion(versions[index + 1]) : undefined;
+    const hasMarkup = !!(current.html && current.html.trim());
+    const hasFullSnapshot = !!(current.snapshot && current.snapshot.trim());
+    // Each copy records its own capture mode. Before its archive arrives the
+    // mode is still known; a failed full-page capture falls back to the watched
+    // part once its markup hydrates instead of claiming a full page exists.
+    const fullPage = hasFullSnapshot || (current.snapshotMode === 'full' && !hasMarkup);
+
+    const bar = el('div', 'snap-bar');
+    const nav = el('div', 'snap-nav');
+    nav.append(
+      snapButton('‹', 'Newer snapshot (←)', index > 0, () => move(-1)),
+      snapButton('›', 'Older snapshot (→)', index < versions.length - 1, () => move(1))
+    );
+
+    const meta = el('div', 'snap-meta');
+    meta.append(
+      el('strong', 'snap-position', 'Snapshot ' + (index + 1) + ' of ' + versions.length),
+      el('span', 'snap-date', fmtDateTime(current.at))
+    );
+
+    const mode = el(
+      'span',
+      'snap-mode' + (fullPage ? ' is-full' : ''),
+      fullPage ? 'Full page' + (current.snapshotTruncated ? ' · trimmed' : '') : 'Watched part'
+    );
+    mode.title = current.snapshotCssSkipped ? 'Some page styles were too large to archive' : '';
+    bar.append(meta, mode, nav);
+
+    // A snapshot is a real, scrollable page. Links become popups and the main
+    // window sends those to the system browser instead of navigating the app.
+    const frame = document.createElement('iframe');
+    frame.className = 'page-copy snapshot-frame';
+    frame.title = 'Page snapshot from ' + fmtDateTime(current.at);
+    frame.setAttribute('sandbox', 'allow-popups allow-same-origin');
+    frame.srcdoc = hasFullSnapshot ? current.snapshot : buildPageCopy(monitor, current, older);
+
+    // A failed newest capture can leave an older, healthy archive on screen.
+    // Say so instead of letting the old page image look like a fresh success.
+    const archiveError = current.snapshotError
+      ? 'Latest page capture failed: ' + shorten(current.snapshotError, 110) +
+        (hasFullSnapshot ? ' (showing an earlier page copy)' : '')
+      : '';
+    const cssNote = current.snapshotCssSkipped ? ' · Some page styles were too large to archive' : '';
+    const tipText = archiveError ||
+      (fullPage
+        ? (current.snapshotTruncated
+            ? 'Full-page snapshot (trimmed at 4 MB) · Links open in your browser · Page scripts are disabled for safety'
+            : 'Full-page snapshot · Links open in your browser · Page scripts are disabled for safety') + cssNote
+        : hasMarkup
+          ? 'Snapshot of the watched content · Click links to open them in your browser' + cssNote
+          : 'This older copy was saved before full markup retention, so its text is shown instead.');
+
+    // allow-same-origin is safe here because the frame never gets allow-scripts;
+    // it lets keyboard navigation work while the reader is inside the snapshot.
+    frame.addEventListener('load', () => {
+      try {
+        frame.contentDocument.addEventListener('keydown', (event) => onKey(event));
+      } catch (error) {
+        /* frame not scriptable; toolbar navigation still works */
+      }
+    });
+
+    const body = el('div', 'snapshot-body');
+    body.append(bar, frame, el('span', 'snapshot-tip', tipText));
+    return body;
+  }
+
+  function buildChanges(monitor, versions) {
+    const index = selectedIndex(versions);
+    const current = versions[index];
+    const older = versions[index + 1];
+    const wrap = el('div', 'changes-view');
+
+    const head = el('div', 'pane-head-row');
+    head.append(el('strong', null, older ? 'What changed' : 'Original copy'));
+
+    if (older) {
+      const limited = current.text.length > 30000 || older.text.length > 30000;
+      const counts = window.DiffText.stats(
+        window.DiffText.diffWords(older.text.slice(0, 30000), current.text.slice(0, 30000))
+      );
+      const stats = el('span', 'diff-stats');
+      stats.append(el('span', 'stat-add', '+' + counts.added + ' added'));
+      if (showRemoved) stats.append(el('span', 'stat-del', '−' + counts.removed + ' removed'));
+      head.append(stats);
+      if (limited) head.append(el('span', 'pane-note', 'first 30,000 characters'));
+    }
+
+    head.append(el('span', 'pane-note', older ? fmtDateTime(older.at) + ' → ' + fmtDateTime(current.at) : fmtDateTime(current.at)));
+
+    const pre = el('pre', 'diff');
+    if (older) {
+      const ops = changeOps(older.text.slice(0, 30000), current.text.slice(0, 30000), showRemoved);
+      for (const op of ops) {
+        if (op.t === 'same') pre.append(document.createTextNode(op.v));
+        else pre.append(el('span', op.t === 'ins' ? 'ins' : 'del', op.v));
+      }
+    } else {
+      pre.textContent = current.text;
+    }
+
+    wrap.append(head, pre);
+    return wrap;
+  }
+
+  function buildPane(monitor, versions) {
+    const pane = el('div', 'pane snapshot-pane');
+    const head = el('div', 'pane-head');
+    const tabs = el('div', 'view-tabs');
+    tabs.append(tabButton('Snapshot', 'snapshot'), tabButton('Changes', 'changes'));
+    head.append(tabs);
+
+    if (viewMode === 'changes') {
+      const toggle = el('label', 'removed-toggle');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = showRemoved;
+      checkbox.addEventListener('change', () => {
+        showRemoved = checkbox.checked;
+        draw(true);
+      });
+      toggle.append(checkbox, el('span', null, 'Show removed'));
+      head.append(toggle);
+    }
+
+    pane.append(head, viewMode === 'snapshot' ? buildSnapshot(monitor, versions) : buildChanges(monitor, versions));
+    return pane;
+  }
+
+  // The latest Ollama summary for this monitor, or a hint when the key is missing.
+  function summaryBox(monitor) {
+    const note = el('div', 'pane-summary');
+    const latest = monitor.summaries && monitor.summaries[0];
+    if (latest) {
+      note.append(
+        el('span', 'summary-label', 'Ollama · ' + (latest.model || 'glm-5.3-flash')),
+        el('p', null, latest.text)
+      );
+    } else if (!state.ollamaKey) {
+      note.append(
+        el('span', 'summary-label', 'Ollama'),
+        el('p', null, 'Add OLLAMA_API_KEY to the .env file in the app folder, then restart Driftwatch to get summaries of changes.')
+      );
+    }
+    note.hidden = !latest && !!state.ollamaKey;
+    return note;
+  }
+
+  function summaryButton(monitor, note) {
+    const btn = button('Summarize with Ollama', 'btn btn-ghost', async () => {
+      btn.disabled = true;
+      btn.textContent = 'Asking Ollama…';
+      const result = await bridge.summarize(monitor.id);
+      btn.disabled = false;
+      btn.textContent = 'Summarize with Ollama';
+      note.hidden = false;
+      note.classList.toggle('is-error', !result.ok);
+      note.replaceChildren(
+        el('span', 'summary-label', result.ok ? 'Ollama · ' + (result.summary.model || 'glm-5.3-flash') : 'Ollama'),
+        el('p', null, result.ok ? result.summary.text : result.error || 'Could not summarize this change.')
+      );
+    });
+    btn.title = 'Ask the glm-5.3-flash cloud model what this change means';
+    return btn;
+  }
+
+  function draw(force) {
+    const monitor = monitorNow();
+    const versions = versionsOf(monitor);
+
+    // A state broadcast (a check starting, a status update) must not reload the
+    // snapshot under the reader and reset their scroll position.
+    const nextSignature = [
+      monitor.name,
+      monitor.url,
+      versions.length,
+      selectedIndex(versions),
+      viewMode,
+      showRemoved ? 'removed' : '',
+      state.ollamaEnabled ? 'ollama' : '',
+      (monitor.summaries && monitor.summaries[0] && monitor.summaries[0].text) || '',
+      (monitor.current && monitor.current.snapshotError) || '',
+      (monitor.current && monitor.current.snapshotTruncated ? 'trimmed' : ''),
+      (monitor.current && monitor.current.snapshotCssSkipped ? 'css-limited' : ''),
+      versions
+        .map(
+          (version) =>
+            (version.at || 0) +
+            ':' +
+            (version.text || '').length +
+            ':' +
+            (version.html || '').length +
+            ':' +
+            (version.snapshotError || '') +
+            ':' +
+            (version.snapshotTruncated ? 't' : '') +
+            ':' +
+            (version.snapshotCssSkipped ? 'c' : '')
+        )
+        .join('|'),
+    ].join('~');
+    if (!force && nextSignature === signature && panel.isConnected) return;
+    signature = nextSignature;
+
+    const enabled = !!state.ollamaEnabled;
+    const note = enabled ? summaryBox(monitor) : null;
+
+    const foot = el('footer', 'modal-foot');
+    foot.append(button('Check now', 'btn btn-ghost', () => bridge.checkNow(id)));
+    if (note) foot.append(summaryButton(monitor, note));
+    foot.append(el('span', 'spacer'), button('Close', 'btn', closeModal));
+
+    panel.replaceChildren(buildHeader(monitor), el('div', 'history-grid'));
+    if (note) panel.append(note);
+    panel.append(foot);
+    const grid = panel.querySelector('.history-grid');
+    if (versions.length > 0) {
+      const list = buildList(monitor, versions);
+      const pane = buildPane(monitor, versions);
+      if (animatePane) {
+        pane.classList.add('pane-enter');
+        animatePane = false;
+      }
+      grid.append(list, pane);
+    } else grid.append(el('p', 'pane-empty', 'No snapshot yet. Run a check to take the first copy.'));
+
+    // Keep the selected copy visible in a long rail without jumping the pane.
+    const active = grid.querySelector('.version.is-active');
+    const railList = active && active.closest('.versions');
+    if (active && railList) {
+      const activeRect = active.getBoundingClientRect();
+      const listRect = railList.getBoundingClientRect();
+      if (activeRect.top < listRect.top) railList.scrollTop += activeRect.top - listRect.top - 8;
+      else if (activeRect.bottom > listRect.bottom) railList.scrollTop += activeRect.bottom - listRect.bottom + 8;
+    }
+
+    // The selected copy's archive may not have arrived yet (or a check added a
+    // new copy while this modal was open). Ask for it once per snapshot time.
+    const selected = versions[selectedIndex(versions)];
+    if (
+      selected &&
+      !historySnapshots.has(versionKey(selected)) &&
+      !historyTried.has(versionKey(selected)) &&
+      !historyHydrating
+    ) {
+      loadHistory(monitor);
+    }
+  }
+
+  // Arrow keys walk the timeline while the history is open: ← newer, → older.
+  function onKey(event) {
+    if (!panel.isConnected) {
+      document.removeEventListener('keydown', onKey, true);
+      return;
+    }
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      move(-1);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      move(1);
+    }
+  }
+  document.addEventListener('keydown', onKey, true);
+
+  const refresh = () => draw();
+
+  // Remove the key listener and the refresh hook as soon as the modal leaves
+  // the document (close button, Escape, or clicking the backdrop). The modal is
+  // nested inside #modalRoot, so the observer must watch the whole subtree.
+  const closeWatcher = new MutationObserver(() => {
+    if (panel.isConnected) return;
+    document.removeEventListener('keydown', onKey, true);
+    if (historyRefresh === refresh) historyRefresh = null;
+    closeWatcher.disconnect();
+  });
+  closeWatcher.observe(document.body, { childList: true, subtree: true });
+
+  showModal(panel);
+  // showModal closes any previous modal, and closeModal clears historyRefresh,
+  // so the refresh hook must be installed after it.
+  historyRefresh = refresh;
+  historySnapshots.clear();
+  historyTried.clear();
+  draw(true);
+}
+
+/* --------------------------------------------------------------------- boot */
+
+function applyWindowChrome(next) {
+  const maximized = !!(next && next.maximized);
+  const fullScreen = !!(next && next.fullScreen);
+  document.body.classList.toggle('is-maximized', maximized);
+  document.body.classList.toggle('is-fullscreen', fullScreen);
+  if (!els.winMax) return;
+  const label = maximized ? 'Restore' : 'Maximize';
+  els.winMax.title = label;
+  els.winMax.setAttribute('aria-label', label);
+  els.winMax.classList.toggle('is-maximized', maximized);
+}
+
+els.addBtn.addEventListener('click', () => window.DriftwatchForm.open(null));
+els.settingsBtn.addEventListener('click', openSettings);
+els.resumeAll.addEventListener('click', () => bridge.setPausedAll(false));
+if (els.winMin) els.winMin.addEventListener('click', () => bridge.windowMinimize());
+if (els.winMax) els.winMax.addEventListener('click', () => bridge.windowToggleMaximize());
+if (els.winClose) els.winClose.addEventListener('click', () => bridge.windowClose());
+if (bridge.onWindowState) bridge.onWindowState(applyWindowChrome);
+if (bridge.getWindowState) bridge.getWindowState().then(applyWindowChrome).catch(() => {});
+
+els.empty.querySelectorAll('.sample').forEach((sample) => {
+  sample.addEventListener('click', () =>
+    window.DriftwatchForm.open(null, {
+      url: sample.dataset.url,
+      name: sample.dataset.name,
+      selector: sample.dataset.selector || '',
+      intervalSec: 300,
+    })
+  );
+});
+
+bridge.onState((next) => {
+  state = next;
+  render();
+  if (historyRefresh) historyRefresh();
+});
+
+bridge.onOpenMonitor((id) => openHistory(id));
+
+bridge.getState().then((next) => {
+  state = next;
+  render();
+});
+
+setInterval(updateTimes, 1000);

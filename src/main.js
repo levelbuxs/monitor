@@ -1,0 +1,1324 @@
+const { app, BrowserWindow, Menu, Notification, Tray, nativeImage, ipcMain, shell, screen } = require('electron');
+const path = require('node:path');
+const os = require('node:os');
+const { roundedWindowRects, windowShapeForBounds } = require('./window-shape');
+const Store = require('./store');
+const { checkUrl, normalizeText, hashText, parsePartLine, titleForUrl, cancelTitleRead, USER_AGENT } = require('./monitor');
+const { PICKER_SCRIPT } = require('./picker-script');
+const { MULTI_PICKER_SCRIPT } = require('./picker-multi-script');
+const { PICKER_STUDIO_SCRIPT } = require('./picker-studio-script');
+const { registerImageProtocol, rewriteAndCache, clearImageCache } = require('./images');
+const DiffText = require('./renderer/diff');
+const { addedText, addedItemsText, changedItemsText, addedPartsText } = require('./changes');
+const Ollama = require('./ollama');
+
+const MIN_INTERVAL = 10;
+const MAX_INTERVAL = 30 * 24 * 60 * 60;
+const HISTORY_LIMIT = 1000;
+// Snapshots are the point of the history view, so markup is kept for every
+// version until this budget is reached; only then do the oldest lose their HTML.
+const MAX_STORED_HTML_BYTES = 25 * 1024 * 1024;
+const SUMMARY_HISTORY_LIMIT = 10;
+const MAX_TEXT = 400000;
+const MAX_HTML = 150000;
+// Full-page visual snapshots are much bigger than the extracted text. They are
+// kept per version until this budget is used, then the oldest lose their page
+// image while their text and watched-content markup stay.
+const MAX_SNAPSHOT = 4000000;
+const MAX_STORED_SNAPSHOT_BYTES = 30 * 1024 * 1024;
+const DEFAULT_SETTLE_MS = 5000;
+const MAX_PART_TEXT = 60000;
+const SAVE_DEBOUNCE_MS = 400;
+const TICK_MS = 1000;
+
+let mainWindow = null;
+let pickerWindow = null;
+let tray = null;
+let traySignature = '';
+let store = null;
+let ticker = null;
+let isQuitting = false;
+let trayHintShown = false;
+const inFlight = new Set();
+// Monitors whose change is being summarized by Ollama; one at a time per monitor.
+const summarizing = new Set();
+let saveTimer = null;
+const startHidden = process.argv.includes('--hidden');
+
+app.setAppUserModelId('com.driftwatch.app');
+
+const hasLock = app.requestSingleInstanceLock();
+if (!hasLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => showMainWindow());
+
+  app.whenReady().then(start).catch((err) => {
+    console.error(err);
+    app.quit();
+  });
+
+  app.on('window-all-closed', () => app.quit());
+}
+
+function start() {
+  // The renderer draws its own title bar and window controls.
+  Menu.setApplicationMenu(null);
+  // A scale-factor change can move the native shape out of alignment even when
+  // the window's DIP bounds look unchanged (for example, dragging between a
+  // 100% and a 150% display).
+  screen.on('display-metrics-changed', scheduleWindowShape);
+  screen.on('display-added', scheduleWindowShape);
+  screen.on('display-removed', scheduleWindowShape);
+  store = new Store(path.join(app.getPath('userData'), 'monitors.json'));
+  registerImageProtocol();
+  registerIpc();
+  createWindow();
+  createTray();
+
+  const now = Date.now();
+  store.all().forEach((m, i) => {
+    m.nextCheckAt = m.paused ? null : now + 1200 + i * 900;
+  });
+  store.save();
+
+  ticker = setInterval(tick, TICK_MS);
+}
+
+const windowShapeTimers = new WeakMap();
+
+function needsManualWindowShape() {
+  if (process.platform !== 'win32') return false;
+  const build = Number(String(os.release()).split('.')[2] || 0);
+  // Windows 11 (22000+) rounds `roundedCorners` windows itself.
+  return build > 0 && build < 22000;
+}
+
+function applyShapeToWindow(win) {
+  if (!needsManualWindowShape() || !win || win.isDestroyed()) return;
+  if (win.isMaximized() || win.isFullScreen() || win.isMinimized()) {
+    try { win.setShape([]); } catch (_) {}
+    return;
+  }
+  // setShape works in window coordinates. Electron's bounds omit part of the
+  // hidden resize border, so extend the region a little; otherwise the native
+  // clip can shave pixels from the right edge of the rendered page. Keep the
+  // radius equal to the CSS 16px so both corners start at the same place.
+  const shape = windowShapeForBounds(win.getBounds());
+  try {
+    win.setShape(roundedWindowRects(shape.width, shape.height, shape.radius));
+  } catch (_) {
+    /* setShape is experimental; a rectangular window is a safe fallback */
+  }
+}
+
+function applyWindowShape() {
+  applyShapeToWindow(mainWindow);
+}
+
+function scheduleShapeForWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  const current = windowShapeTimers.get(win);
+  if (current) clearTimeout(current);
+  windowShapeTimers.set(
+    win,
+    setTimeout(() => {
+      windowShapeTimers.delete(win);
+      applyShapeToWindow(win);
+    }, 24)
+  );
+}
+
+function scheduleWindowShape() {
+  scheduleShapeForWindow(mainWindow);
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1180,
+    height: 820,
+    minWidth: 760,
+    minHeight: 560,
+    backgroundColor: '#eef2fa',
+    title: 'Driftwatch',
+    frame: false,
+    roundedCorners: true,
+    hasShadow: true,
+    show: false,
+    icon: path.join(__dirname, '..', 'assets', 'tray.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  // A snapshot is a real page: clicking a link must open it in the browser,
+  // never inside the app window.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const current = mainWindow ? mainWindow.webContents.getURL() : '';
+    if (url === current) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+  });
+  mainWindow.once('ready-to-show', () => {
+    applyWindowShape();
+    if (!startHidden) mainWindow.show();
+  });
+  // If ready-to-show is missed (a slow first paint), still show the window.
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (!startHidden && mainWindow && !mainWindow.isVisible()) mainWindow.show();
+    sendWindowState();
+  });
+
+  ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'].forEach((event) => {
+    mainWindow.on(event, () => {
+      sendWindowState();
+      scheduleWindowShape();
+    });
+  });
+  // Apply immediately while resizing, or the old region clips the growing edge.
+  mainWindow.on('resize', applyWindowShape);
+  mainWindow.on('resized', applyWindowShape);
+  mainWindow.on('show', scheduleWindowShape);
+  mainWindow.on('restore', scheduleWindowShape);
+
+  // Closing the window keeps checks running: the app lives on in the tray.
+  mainWindow.on('close', (event) => {
+    if (isQuitting) return;
+    event.preventDefault();
+    mainWindow.hide();
+    hintTrayOnce();
+  });
+
+  mainWindow.on('closed', () => {
+    const timer = windowShapeTimers.get(mainWindow);
+    if (timer) clearTimeout(timer);
+    windowShapeTimers.delete(mainWindow);
+    mainWindow = null;
+  });
+
+  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+}
+
+function windowStatePayload() {
+  const alive = !!mainWindow && !mainWindow.isDestroyed();
+  return {
+    maximized: alive ? mainWindow.isMaximized() : false,
+    fullScreen: alive ? mainWindow.isFullScreen() : false,
+  };
+}
+
+function sendWindowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send('window:state', windowStatePayload());
+  } catch (_) {
+    /* the renderer may not be ready yet */
+  }
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  scheduleWindowShape();
+}
+
+function createTray() {
+  let image = nativeImage.createFromPath(path.join(__dirname, '..', 'assets', 'tray.png'));
+  if (image.isEmpty()) image = nativeImage.createEmpty();
+  if (!image.isEmpty()) image = image.resize({ width: 16, height: 16 });
+
+  try {
+    tray = new Tray(image);
+  } catch (err) {
+    console.error('Could not create the tray icon:', err.message);
+    tray = null;
+    return;
+  }
+
+  tray.setToolTip('Driftwatch');
+  tray.on('click', () => showMainWindow());
+  tray.on('double-click', () => showMainWindow());
+  updateTray();
+}
+
+function updateTray() {
+  if (!tray || tray.isDestroyed() || !store) return;
+
+  const monitors = store.all();
+  const pausedAll = isPausedAll();
+  const running = monitors.filter((m) => !m.paused).length;
+  const autostart = autostartEnabled();
+  const signature = monitors.length + '|' + pausedAll + '|' + running + '|' + autostart;
+
+  tray.setToolTip(
+    'Driftwatch — ' +
+      (monitors.length === 0 ? 'no monitors' : monitors.length + (monitors.length === 1 ? ' monitor' : ' monitors')) +
+      (pausedAll ? ', all checks paused' : '')
+  );
+
+  if (signature === traySignature) return;
+  traySignature = signature;
+
+  const status =
+    monitors.length === 0
+      ? 'No monitors yet'
+      : pausedAll
+        ? 'All checks paused'
+        : running + ' of ' + monitors.length + ' running';
+
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'Open Driftwatch', click: () => showMainWindow() },
+      { type: 'separator' },
+      { label: status, enabled: false },
+      {
+        label: 'Pause all monitors',
+        type: 'checkbox',
+        checked: pausedAll,
+        // Electron hands the handler a menu-item copy whose `checked` can be
+        // stale, so flip our own persisted state instead of reading it.
+        click: () => setPausedAll(!isPausedAll()),
+      },
+      {
+        label: 'Start with Windows',
+        type: 'checkbox',
+        checked: autostart,
+        click: () => setAutostart(!autostartEnabled()),
+      },
+      { label: 'Clear image cache', click: () => clearImageCache() },
+      { type: 'separator' },
+      { label: 'Quit Driftwatch', click: () => quitApp() },
+    ])
+  );
+}
+
+function hintTrayOnce() {
+  if (trayHintShown) return;
+  trayHintShown = true;
+  if (!Notification.isSupported()) return;
+  new Notification({
+    title: 'Driftwatch is still running',
+    body: 'Checks continue in the system tray. Right-click the tray icon to pause or quit.',
+  }).show();
+}
+
+function quitApp() {
+  isQuitting = true;
+  app.quit();
+}
+
+function isPausedAll() {
+  return !!store.getSetting('pausedAll', false);
+}
+
+// Ollama summaries are an advanced, opt-in feature: off until enabled in
+// Settings → Advanced, and never called while it is off.
+function isOllamaEnabled() {
+  return !!store.getSetting('ollamaInsights', false);
+}
+
+function autostartEnabled() {
+  try {
+    return !!app.getLoginItemSettings().openAtLogin;
+  } catch (_) {
+    return false;
+  }
+}
+
+function setAutostart(value) {
+  try {
+    app.setLoginItemSettings({ openAtLogin: !!value, args: ['--hidden'] });
+  } catch (err) {
+    console.error('Could not change the startup setting:', err.message);
+  }
+  updateTray();
+}
+
+// Saves are coalesced: a check every few seconds must not rewrite the whole
+// file each time, and concurrent writes could interleave.
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    if (store) store.save();
+  }, SAVE_DEBOUNCE_MS);
+}
+
+function flushSave() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (store) store.save();
+}
+
+// Truncating at a tag boundary keeps the stored snapshot parseable and avoids
+// ending halfway through an element when a page is very large.
+function capHtml(html, max) {
+  if (html.length <= max) return html;
+  const boundary = html.lastIndexOf('>', max);
+  return boundary > max * 0.6 ? html.slice(0, boundary + 1) : html.slice(0, max);
+}
+
+function pruneVersions(monitor) {
+  let htmlBytes = monitor.current && monitor.current.html ? monitor.current.html.length : 0;
+  let snapshotBytes = monitor.current && monitor.current.snapshot ? monitor.current.snapshot.length : 0;
+
+  monitor.versions.forEach((version, index) => {
+    if (version.html) {
+      htmlBytes += version.html.length;
+      // Keep the ten newest snapshots no matter what; beyond the budget, older
+      // markup is dropped but their text stays (the view falls back to text).
+      if (htmlBytes > MAX_STORED_HTML_BYTES && index >= 9) version.html = '';
+    }
+
+    if (version.snapshot) {
+      snapshotBytes += version.snapshot.length;
+      // Page images are large. Keep the newest few unconditionally, then drop
+      // the oldest page archives once the per-monitor budget is used up.
+      if (snapshotBytes > MAX_STORED_SNAPSHOT_BYTES && index >= 2) version.snapshot = '';
+    }
+
+    // Only the newest previous version is used to report what is new or which
+    // price moved, so older ones do not need to carry item/part payloads.
+    if (index >= 1) {
+      if (version.items) version.items = null;
+      if (version.parts) version.parts = null;
+    }
+  });
+}
+
+// Parts are only worth storing when there is more than one and at least one is
+// labelled: that is what lets an alert say which section changed.
+function normalizeParts(rawParts, monitor) {
+  if (!Array.isArray(rawParts) || rawParts.length < 2) return null;
+  if (!rawParts.some((part) => part && String(part.label || '').trim())) return null;
+
+  return rawParts.slice(0, 12).map((part) => ({
+    label: String((part && part.label) || '').trim().slice(0, 60),
+    text: normalizeText(part && part.text, monitor).slice(0, MAX_PART_TEXT),
+  }));
+}
+
+// What the reader should extract for this monitor: one or more parts, a list of
+// exclusions, or a product list.
+function monitorSpec(monitor) {
+  const extras = Array.isArray(monitor.extraSelectors) ? monitor.extraSelectors.filter(Boolean) : [];
+  const exclude = Array.isArray(monitor.excludeSelectors) ? monitor.excludeSelectors.filter(Boolean) : [];
+
+  if (monitor.watchMode === 'items') {
+    return Object.assign(
+      {
+        parts: [{ selector: monitor.selector || '', label: '' }],
+        exclude: exclude,
+        mode: 'items',
+        itemTitleSelector: monitor.itemTitleSelector || '',
+        itemPriceSelector: monitor.itemPriceSelector || '',
+      },
+      captureOptions(monitor)
+    );
+  }
+
+  const parts = [];
+  if (monitor.selector) parts.push({ selector: monitor.selector, label: '' });
+  extras.forEach((line) => {
+    const part = parsePartLine(line);
+    if (part.selector) parts.push(part);
+  });
+  if (!parts.length) parts.push({ selector: '', label: '' });
+
+  return Object.assign({ parts: parts, exclude: exclude, mode: 'page' }, captureOptions(monitor));
+}
+
+// Wait/scroll/visual-snapshot controls are capture settings, not part of what is
+// watched, so changing them never resets the baseline.
+function captureOptions(monitor) {
+  return {
+    settleMs: clampSettle(monitor && monitor.settleMs),
+    scroll: !!(monitor && monitor.scrollBeforeCapture),
+    snapshot: !monitor || monitor.fullPageSnapshot !== false,
+  };
+}
+
+function clampSettle(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return DEFAULT_SETTLE_MS;
+  return Math.max(0, Math.min(60000, n));
+}
+
+// What is being watched, as opposed to settings like the name or interval.
+// Editing this starts a fresh baseline: a new selection is a new subject, not a
+// change on the page.
+function selectionSignature(monitor) {
+  return JSON.stringify([
+    monitor.url || '',
+    monitor.selector || '',
+    monitor.watchMode || 'page',
+    monitor.extraSelectors || [],
+    monitor.excludeSelectors || [],
+    monitor.itemTitleSelector || '',
+    monitor.itemPriceSelector || '',
+  ]);
+}
+
+function passesConditions(monitor, added) {
+  const conditions = monitor.conditions || {};
+  const compact = String(added || '').replace(/\s/g, '');
+
+  const minChars = Number(conditions.minAddedChars) || 0;
+  if (minChars > 0 && compact.length < minChars) return false;
+
+  const words = Array.isArray(conditions.words) ? conditions.words.filter(Boolean) : [];
+  if (words.length) {
+    const haystack = String(added || '').toLowerCase();
+    if (!words.some((word) => haystack.includes(String(word).toLowerCase()))) return false;
+  }
+
+  const pattern = String(conditions.pattern || '').trim();
+  if (pattern) {
+    try {
+      if (!new RegExp(pattern, 'i').test(added || '')) return false;
+    } catch (_) {
+      /* an invalid pattern is treated as no pattern */
+    }
+  }
+
+  return true;
+}
+
+function sanitizeConditions(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  return {
+    words: sanitizeWords(source.words),
+    pattern: String(source.pattern || '').trim().slice(0, 200),
+    minAddedChars: Math.max(0, Math.min(100000, Math.round(Number(source.minAddedChars) || 0))),
+  };
+}
+
+function setPausedAll(value) {
+  const paused = !!value;
+  store.setSetting('pausedAll', paused);
+
+  const now = Date.now();
+  store.all().forEach((m, index) => {
+    if (paused) m.nextCheckAt = null;
+    else if (!m.paused) m.nextCheckAt = now + 500 + index * 400;
+  });
+
+  store.save();
+  updateTray();
+  broadcast();
+}
+
+// The renderer only needs text to draw the watchlist. Full-page snapshots can
+// be megabytes each, so they are fetched when history opens instead of being
+// serialized over IPC on every state broadcast.
+function lightMonitor(monitor) {
+  return Object.assign({}, monitor, {
+    current: monitor.current
+      ? Object.assign({}, monitor.current, { html: '', snapshot: '' })
+      : null,
+    versions: (monitor.versions || []).map((version) =>
+      Object.assign({}, version, { html: '', snapshot: '' })
+    ),
+  });
+}
+
+function publicState() {
+  return {
+    monitors: store.all().map(lightMonitor),
+    checking: Array.from(inFlight),
+    pausedAll: isPausedAll(),
+    ollamaEnabled: isOllamaEnabled(),
+    ollamaKey: isOllamaEnabled() && Ollama.keyPresent(),
+    now: Date.now(),
+  };
+}
+
+function broadcast() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('state:update', publicState());
+}
+
+function sanitizeUrl(raw) {
+  try {
+    const url = new URL(String(raw || '').trim());
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url.toString();
+  } catch (_) {
+    return null;
+  }
+}
+
+function sanitizeSelectors(value, limit = 10) {
+  const list = Array.isArray(value) ? value : String(value || '').split('\n');
+  const out = [];
+  for (const entry of list) {
+    const selector = String(entry == null ? '' : entry).trim().slice(0, 300);
+    if (!selector) continue;
+    if (out.includes(selector)) continue;
+    out.push(selector);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function sanitizeWords(value) {
+  const list = Array.isArray(value) ? value : String(value || '').split('\n');
+  const out = [];
+  for (const entry of list) {
+    const word = String(entry == null ? '' : entry).trim().slice(0, 120);
+    if (!word) continue;
+    if (out.some((existing) => existing.toLowerCase() === word.toLowerCase())) continue;
+    out.push(word);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+function clampInterval(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return 300;
+  return Math.min(MAX_INTERVAL, Math.max(MIN_INTERVAL, n));
+}
+
+function tick() {
+  if (!store) return;
+  if (isPausedAll()) return;
+
+  const now = Date.now();
+  for (const m of store.all()) {
+    if (m.paused) continue;
+    if (inFlight.has(m.id)) continue;
+    if (!m.nextCheckAt || m.nextCheckAt <= now) checkMonitor(m.id);
+  }
+}
+
+// A blank monitor name should become the page title even when checks are
+// paused or the first read fails, so the title is resolved independently of
+// the check scheduler.
+function nameMonitorFromTitle(monitor) {
+  if (!monitor || !monitor.autoName || monitor.pageTitle) return;
+  if (monitor.autoNameTitleTried) return;
+  const id = monitor.id;
+  const url = String(monitor.url || '');
+  // One attempt per monitor, so a page that cannot be read does not trigger a
+  // hidden title load on every failed check.
+  monitor.autoNameTitleTried = true;
+  scheduleSave();
+  titleForUrl(url)
+    .then((title) => {
+      const clean = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!clean) return;
+      const current = store.get(id);
+      if (!current || !current.autoName || String(current.url || '') !== url) return;
+      current.name = clean;
+      current.pageTitle = clean.slice(0, 160);
+      current.autoName = false;
+      store.save();
+      updateTray();
+      broadcast();
+    })
+    .catch(() => {
+      /* the hostname placeholder is a safe fallback */
+    });
+}
+
+async function checkMonitor(id) {
+  const m = store.get(id);
+  if (!m || m.paused || inFlight.has(id)) return;
+  if (isPausedAll()) return;
+
+  inFlight.add(id);
+  broadcast();
+
+  const result = await checkUrl(m.url, monitorSpec(m));
+  inFlight.delete(id);
+
+  const monitor = store.get(id);
+  if (!monitor) {
+    broadcast();
+    return;
+  }
+
+  const now = Date.now();
+  monitor.lastCheckAt = now;
+  monitor.checkCount = (monitor.checkCount || 0) + 1;
+  monitor.nextCheckAt = monitor.paused ? null : now + monitor.intervalSec * 1000;
+
+  if (result.ok) {
+    const text = normalizeText(result.text, monitor).slice(0, MAX_TEXT);
+    const html = capHtml(rewriteAndCache(String(result.html || ''), monitor.url), MAX_HTML);
+    const snapshotRaw = String(result.snapshotHtml || '');
+    const snapshotRewritten = snapshotRaw ? rewriteAndCache(snapshotRaw, monitor.url) : '';
+    const snapshot = snapshotRewritten ? capHtml(snapshotRewritten, MAX_SNAPSHOT) : '';
+    // Compare the capped result with the rewritten markup that was actually
+    // capped, not the raw archive, so URL rewrites cannot hide truncation.
+    const snapshotTruncated = !!snapshotRewritten && snapshot.length < snapshotRewritten.length;
+    const snapshotError = String(result.snapshotError || '');
+    const snapshotCssSkipped = !!result.snapshotCssSkipped;
+    // Remember how each copy was captured, so turning the setting off later
+    // does not mislabel an older full-page archive as a watched part.
+    const snapshotMode = monitor.fullPageSnapshot === false ? 'part' : 'full';
+    const items = Array.isArray(result.items) ? result.items.slice(0, 200) : null;
+    const parts = normalizeParts(result.parts, monitor);
+    const hash = hashText(text);
+    monitor.lastError = null;
+    if (result.title) monitor.pageTitle = result.title;
+    // A monitor saved without a name is named from the page itself. Drop the
+    // hostname placeholder as soon as the first real title arrives.
+    if (monitor.autoName && monitor.pageTitle) {
+      monitor.name = String(monitor.pageTitle).trim().slice(0, 120) || monitor.name;
+      monitor.autoName = false;
+    }
+
+    if (!monitor.current) {
+      monitor.current = {
+        hash,
+        text,
+        html,
+        snapshot,
+        snapshotError,
+        snapshotTruncated,
+        snapshotCssSkipped,
+        snapshotMode,
+        items,
+        parts,
+        at: now,
+      };
+      monitor.status = 'ok';
+    } else if (monitor.current.hash !== hash) {
+      const previous = {
+        at: monitor.current.at,
+        hash: monitor.current.hash,
+        text: monitor.current.text,
+        html: monitor.current.html || '',
+        snapshot: monitor.current.snapshot || '',
+        snapshotError: monitor.current.snapshotError || '',
+        snapshotTruncated: !!monitor.current.snapshotTruncated,
+        snapshotCssSkipped: !!monitor.current.snapshotCssSkipped,
+        snapshotMode: monitor.current.snapshotMode || '',
+        items: monitor.current.items || null,
+        parts: monitor.current.parts || null,
+      };
+      monitor.versions.unshift(previous);
+      monitor.versions = monitor.versions.slice(0, HISTORY_LIMIT);
+      monitor.current = {
+        hash,
+        text,
+        html,
+        snapshot,
+        snapshotError,
+        snapshotTruncated,
+        snapshotCssSkipped,
+        snapshotMode,
+        items,
+        parts,
+        at: now,
+      };
+      monitor.status = 'changed';
+      monitor.changes = (monitor.changes || 0) + 1;
+      monitor.lastChangedAt = now;
+      pruneVersions(monitor);
+
+      const added =
+        addedItemsText(previous.items, items) ||
+        changedItemsText(previous.items, items) ||
+        addedPartsText(previous.parts, parts) ||
+        addedText(previous.text, text);
+      if (passesConditions(monitor, added)) {
+        monitor.lastNotifiedAt = now;
+        if (monitor.sound !== false) {
+          try {
+            shell.beep();
+          } catch (_) {
+            /* no audio device */
+          }
+        }
+        notifyChange(monitor, added);
+        summarizeMonitor(monitor, added);
+      }
+    } else {
+      monitor.status = 'ok';
+      // Keep the page copy current so the rendered view works for monitors that
+      // were created before snapshots existed (and for pages that drift).
+      monitor.current.html = html || monitor.current.html || '';
+      if (snapshot) monitor.current.snapshot = snapshot;
+      monitor.current.snapshotError = snapshotError;
+      monitor.current.snapshotTruncated = snapshotTruncated;
+      monitor.current.snapshotCssSkipped = snapshotCssSkipped;
+      monitor.current.snapshotMode = snapshotMode;
+      if (items) monitor.current.items = items;
+      if (parts) monitor.current.parts = parts;
+    }
+  } else {
+    monitor.status = 'error';
+    monitor.lastError = result.error;
+    // If the first check fails, still try once for the page title rather than
+    // leaving a hostname placeholder forever.
+    if (monitor.autoName && !monitor.pageTitle && !monitor.autoNameTitleTried) {
+      nameMonitorFromTitle(monitor);
+    }
+  }
+
+  scheduleSave();
+  updateTray();
+  broadcast();
+}
+
+// Asks Ollama's cloud model for a short plain-text summary of a change. Runs in
+// the main process so OLLAMA_API_KEY never reaches the window.
+async function summarizeMonitor(monitor, added) {
+  if (!isOllamaEnabled()) return null;
+  if (!added || summarizing.has(monitor.id)) return null;
+
+  summarizing.add(monitor.id);
+  const result = await Ollama.summarizeChange({ name: monitor.name, url: monitor.url, added: added });
+  summarizing.delete(monitor.id);
+
+  const target = store.get(monitor.id);
+  if (!target || !result.ok) return result.ok ? null : { monitorId: monitor.id, error: result.error };
+
+  const entry = { at: Date.now(), text: result.text, model: Ollama.MODEL };
+  if (!Array.isArray(target.summaries)) target.summaries = [];
+  target.summaries.unshift(entry);
+  target.summaries = target.summaries.slice(0, SUMMARY_HISTORY_LIMIT);
+
+  scheduleSave();
+  broadcast();
+  return entry;
+}
+
+// What was added since the previous version; removals are deliberately ignored.
+function addedPreview(monitor) {
+  const current = String((monitor.current && monitor.current.text) || '');
+  const previous = monitor.versions && monitor.versions[0] ? String(monitor.versions[0].text || '') : '';
+
+  if (previous) {
+    const ops = DiffText.diffWords(previous.slice(0, 4000), current.slice(0, 4000));
+    const added = ops
+      .filter((op) => op.t === 'ins')
+      .map((op) => op.v.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    if (added) return added;
+  }
+
+  return current.split('\n').find((line) => line.trim()) || 'New content detected';
+}
+
+function notifyChange(monitor, added) {
+  if (monitor.notify === false) return;
+  if (!Notification.isSupported()) return;
+
+  const preview = added || addedPreview(monitor);
+  const body = preview.length > 180 ? preview.slice(0, 177) + '…' : preview;
+
+  const notification = new Notification({
+    title: monitor.name + ' changed',
+    body,
+    silent: false,
+  });
+
+  notification.on('click', () => {
+    showMainWindow();
+    if (mainWindow) mainWindow.webContents.send('ui:open-monitor', monitor.id);
+  });
+
+  notification.show();
+
+  if (mainWindow && mainWindow.isVisible() && !mainWindow.isFocused()) mainWindow.flashFrame(true);
+}
+
+function openPicker(rawUrl, options) {
+  const settings = options || {};
+  const studio = !!settings.studio;
+  const multi = !studio && !!settings.multi;
+  const url = sanitizeUrl(rawUrl);
+  if (!url) return Promise.resolve({ ok: false, error: 'Enter the page address first, then pick an element.' });
+
+  // The studio is about to load the same page; an outstanding title lookup is
+  // no longer useful and would only compete for network and CPU.
+  cancelTitleRead();
+  if (pickerWindow && !pickerWindow.isDestroyed()) pickerWindow.destroy();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let injected = false;
+    let revealed = false;
+    let revealTimer = null;
+    let loadTimer = null;
+    let self = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (revealTimer) clearTimeout(revealTimer);
+      if (loadTimer) clearTimeout(loadTimer);
+      if (self && !self.isDestroyed()) self.destroy();
+      if (pickerWindow === self) pickerWindow = null;
+      resolve(result);
+    };
+
+    const reveal = () => {
+      if (revealed || settled) return;
+      if (!self || self.isDestroyed()) return;
+      revealed = true;
+      try {
+        self.show();
+        applyShapeToWindow(self);
+      } catch (_) {
+        /* the window closed before it could be shown */
+      }
+    };
+
+    const host = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    const display = host ? screen.getDisplayMatching(host.getBounds()) : screen.getPrimaryDisplay();
+    const area = display.workArea;
+    const pickerWidth = Math.min(1240, Math.max(700, area.width - 48));
+    const pickerHeight = Math.min(880, Math.max(500, area.height - 48));
+
+    try {
+      self = new BrowserWindow({
+        width: pickerWidth,
+        height: pickerHeight,
+        x: Math.round(area.x + (area.width - pickerWidth) / 2),
+        y: Math.round(area.y + (area.height - pickerHeight) / 2),
+        minWidth: Math.min(700, pickerWidth),
+        minHeight: Math.min(500, pickerHeight),
+        show: false,
+        title: (studio ? 'Customize on page — ' : multi ? 'Select parts — ' : 'Pick an element — ') + 'Driftwatch',
+        frame: false,
+        roundedCorners: true,
+        hasShadow: true,
+        backgroundColor: '#0f172a',
+        icon: path.join(__dirname, '..', 'assets', 'tray.png'),
+        webPreferences: {
+          preload: path.join(__dirname, 'picker-preload.js'),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: false,
+          // A hidden picker window is background-throttled by Chromium unless
+          // this is off, which made the old picker feel like it was stuck.
+          backgroundThrottling: false,
+          paintWhenInitiallyHidden: true,
+        },
+      });
+      pickerWindow = self;
+    } catch (err) {
+      resolve({ ok: false, error: 'Could not open the picker: ' + err.message });
+      return;
+    }
+
+    const win = self;
+    // The studio is normally injected at dom-ready before the page paints. The
+    // fallback only shows the window if that takes unusually long, and the load
+    // watchdog guarantees the form never waits forever.
+    revealTimer = setTimeout(reveal, 5000);
+    loadTimer = setTimeout(() => {
+      finish({ ok: false, error: 'The page took too long to load. Check the address and try again.' });
+    }, 30000);
+    const wc = win.webContents;
+    win.once('ready-to-show', () => {
+      if (injected) reveal();
+    });
+    // Before the studio chrome exists there is no close button, so Escape must
+    // still be able to cancel the frameless window.
+    wc.on('before-input-event', (event, input) => {
+      if (injected || input.type !== 'keyDown' || input.key !== 'Escape') return;
+      event.preventDefault();
+      finish({ ok: false, canceled: true });
+    });
+    // Shape changes are coalesced: calling setShape on every resize event is
+    // expensive and made dragging the picker window stutter.
+    win.on('resize', () => scheduleShapeForWindow(win));
+    win.on('resized', () => scheduleShapeForWindow(win));
+    win.on('show', () => scheduleShapeForWindow(win));
+
+    wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+    wc.ipc.on('picker:choose', (_event, payload) => {
+      finish({
+        ok: true,
+        selector: String((payload && payload.selector) || ''),
+        text: String((payload && payload.text) || ''),
+        similarSelector: String((payload && payload.similarSelector) || ''),
+        similarCount: Number((payload && payload.similarCount) || 0),
+        pageUrl: url,
+      });
+    });
+    wc.ipc.on('picker:choose-many', (_event, payload) => {
+      const selectors = (Array.isArray(payload && payload.selectors) ? payload.selectors : [])
+        .map((entry) => ({
+          selector: String((entry && entry.selector) || ''),
+          text: String((entry && entry.text) || ''),
+          similarSelector: String((entry && entry.similarSelector) || ''),
+          similarCount: Number((entry && entry.similarCount) || 0),
+        }))
+        .filter((entry) => entry.selector);
+
+      finish({ ok: true, multi: true, pageUrl: url, selectors: selectors });
+    });
+    wc.ipc.on('picker:studio-apply', (_event, payload) => {
+      const clean = (list) =>
+        (Array.isArray(list) ? list : [])
+          .map((entry) => ({
+            selector: String((entry && entry.selector) || ''),
+            baseSelector: String((entry && entry.baseSelector) || ''),
+            text: String((entry && entry.text) || ''),
+            similarSelector: String((entry && entry.similarSelector) || ''),
+            similarCount: Number((entry && entry.similarCount) || 0),
+          }))
+          .filter((entry) => entry.selector);
+
+      finish({
+        ok: true,
+        studio: true,
+        pageUrl: url,
+        pageTitle: String((payload && payload.pageTitle) || ''),
+        watch: clean(payload && payload.watch),
+        ignore: clean(payload && payload.ignore),
+      });
+    });
+    wc.ipc.on('picker:cancel', () => finish({ ok: false, canceled: true }));
+    win.on('closed', () => finish({ ok: false, canceled: true }));
+
+    // Injecting at dom-ready starts selection before images and fonts finish,
+    // which is where most of the old picker's delay came from. Listening on
+    // every dom-ready also recovers if a page redirects just as the studio is
+    // being injected.
+    const initial = settings.initial && typeof settings.initial === 'object' ? settings.initial : {};
+    const clean = (value) => (Array.isArray(value) ? value.map(String).filter(Boolean).slice(0, 10) : []);
+    const prelude = studio
+      ? 'window.__DRIFTWATCH_STUDIO_OPTIONS__ = ' +
+        JSON.stringify({
+          watch: clean(initial.watch),
+          ignore: clean(initial.ignore),
+          mode: initial.mode === 'ignore' ? 'ignore' : initial.mode === 'watch' ? 'watch' : '',
+        }) +
+        ';\n'
+      : '';
+    const script = prelude + (studio ? PICKER_STUDIO_SCRIPT : multi ? MULTI_PICKER_SCRIPT : PICKER_SCRIPT);
+
+    wc.on('dom-ready', () => {
+      if (settled || win.isDestroyed()) return;
+      wc.executeJavaScript(script, true)
+        .then(() => {
+          injected = true;
+          if (loadTimer) {
+            clearTimeout(loadTimer);
+            loadTimer = null;
+          }
+          reveal();
+        })
+        .catch(() => {
+          // Do not lock a dead page behind the navigation guard: tell the form
+          // instead of leaving a blank picker window open.
+          finish({ ok: false, error: 'The page studio could not start on this page.' });
+        });
+    });
+
+    // Once the studio is on the page, a click on a page link must not replace
+    // the page and throw the current selection away.
+    wc.on('will-navigate', (event) => {
+      if (injected) event.preventDefault();
+    });
+
+    win.loadURL(url, { userAgent: USER_AGENT }).catch((err) => {
+      finish({ ok: false, error: 'Could not open the page: ' + (err && err.message ? err.message : 'unknown error') });
+    });
+  });
+}
+
+function registerIpc() {
+  ipcMain.handle('state:get', () => publicState());
+
+  ipcMain.handle('window:state', () => windowStatePayload());
+  ipcMain.handle('window:minimize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+    return windowStatePayload();
+  });
+  ipcMain.handle('window:toggle-maximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMaximized()) mainWindow.unmaximize();
+      else mainWindow.maximize();
+    }
+    return windowStatePayload();
+  });
+  ipcMain.handle('window:close', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+    return { ok: true };
+  });
+
+  ipcMain.handle('monitor:add', (_event, spec) => {
+    const url = sanitizeUrl(spec && spec.url);
+    if (!url) return { ok: false, error: 'Please enter a valid http:// or https:// address.' };
+
+    const name = String((spec && spec.name) || '').trim();
+    const pageTitle = String((spec && spec.pageTitle) || '').trim().slice(0, 160);
+    const selector = String((spec && spec.selector) || '').trim();
+    const watchMode = spec && spec.watchMode === 'items' ? 'items' : 'page';
+    if (watchMode === 'items' && !selector) {
+      return { ok: false, error: 'Item mode needs a selector for one item, such as a product card.' };
+    }
+
+    const monitor = store.add({
+      name: name || pageTitle || new URL(url).hostname,
+      pageTitle: pageTitle,
+      autoName: !name,
+      url,
+      selector: selector,
+      watchMode: watchMode,
+      extraSelectors: sanitizeSelectors(spec && spec.extraSelectors),
+      excludeSelectors: sanitizeSelectors(spec && spec.excludeSelectors),
+      itemTitleSelector: String((spec && spec.itemTitleSelector) || '').trim().slice(0, 300),
+      itemPriceSelector: String((spec && spec.itemPriceSelector) || '').trim().slice(0, 300),
+      settleMs: clampSettle(spec && spec.settleMs),
+      scrollBeforeCapture: !(spec && spec.scrollBeforeCapture === false),
+      fullPageSnapshot: !(spec && spec.fullPageSnapshot === false),
+      intervalSec: clampInterval(spec && spec.intervalSec),
+      notify: !(spec && spec.notify === false),
+      sound: !(spec && spec.sound === false),
+      ignoreNumbers: !!(spec && spec.ignoreNumbers),
+      ignoreWords: sanitizeWords(spec && spec.ignoreWords),
+      conditions: sanitizeConditions(spec && spec.conditions),
+      status: 'pending',
+      nextCheckAt: Date.now(),
+    });
+
+    store.save();
+    updateTray();
+    broadcast();
+    // When checks run, the first read already supplies the title. Resolve it
+    // separately only while the scheduler is paused, so adding a monitor never
+    // loads the same page twice.
+    if (monitor.autoName && !monitor.pageTitle && isPausedAll()) nameMonitorFromTitle(monitor);
+    checkMonitor(monitor.id);
+    return { ok: true, id: monitor.id };
+  });
+
+  ipcMain.handle('monitor:update', (_event, id, patch) => {
+    const m = store.get(id);
+    if (!m) return { ok: false, error: 'That monitor no longer exists.' };
+    const next = patch || {};
+    const beforeSelection = selectionSignature(m);
+
+    const nextMode = next.watchMode !== undefined ? (next.watchMode === 'items' ? 'items' : 'page') : m.watchMode;
+    const nextSelector = typeof next.selector === 'string' ? next.selector.trim() : m.selector;
+    if (nextMode === 'items' && !String(nextSelector || '').trim()) {
+      return { ok: false, error: 'Item mode needs a selector for one item, such as a product card.' };
+    }
+
+    if (typeof next.name === 'string' && next.name.trim()) {
+      m.name = next.name.trim();
+      // A user-provided name must win over the eventual page title.
+      m.autoName = false;
+    }
+    if (typeof next.pageTitle === 'string' && next.pageTitle.trim()) {
+      m.pageTitle = next.pageTitle.trim().slice(0, 160);
+    }
+    if (typeof next.url === 'string') {
+      const url = sanitizeUrl(next.url);
+      if (!url) return { ok: false, error: 'Please enter a valid http:// or https:// address.' };
+      m.url = url;
+    }
+    if (typeof next.selector === 'string') m.selector = next.selector.trim();
+    if (next.watchMode !== undefined) m.watchMode = next.watchMode === 'items' ? 'items' : 'page';
+    if (next.extraSelectors !== undefined) m.extraSelectors = sanitizeSelectors(next.extraSelectors);
+    if (next.excludeSelectors !== undefined) m.excludeSelectors = sanitizeSelectors(next.excludeSelectors);
+    if (typeof next.itemTitleSelector === 'string') m.itemTitleSelector = next.itemTitleSelector.trim().slice(0, 300);
+    if (typeof next.itemPriceSelector === 'string') m.itemPriceSelector = next.itemPriceSelector.trim().slice(0, 300);
+    if (next.settleMs != null) m.settleMs = clampSettle(next.settleMs);
+    if (typeof next.scrollBeforeCapture === 'boolean') m.scrollBeforeCapture = next.scrollBeforeCapture;
+    if (typeof next.fullPageSnapshot === 'boolean') m.fullPageSnapshot = next.fullPageSnapshot;
+    if (
+      next.settleMs != null ||
+      next.scrollBeforeCapture !== undefined ||
+      next.fullPageSnapshot !== undefined
+    ) {
+      m.nextCheckAt = Date.now();
+    }
+    if (
+      next.extraSelectors !== undefined ||
+      next.excludeSelectors !== undefined ||
+      next.watchMode !== undefined ||
+      next.itemTitleSelector !== undefined ||
+      next.itemPriceSelector !== undefined
+    ) {
+      m.nextCheckAt = Date.now();
+    }
+    if (next.intervalSec != null) m.intervalSec = clampInterval(next.intervalSec);
+    if (typeof next.notify === 'boolean') m.notify = next.notify;
+    if (typeof next.sound === 'boolean') m.sound = next.sound;
+    if (next.conditions !== undefined) m.conditions = sanitizeConditions(next.conditions);
+    if (typeof next.ignoreNumbers === 'boolean') m.ignoreNumbers = next.ignoreNumbers;
+    if (next.ignoreWords !== undefined) {
+      m.ignoreWords = sanitizeWords(next.ignoreWords);
+      m.nextCheckAt = Date.now();
+    }
+    if (typeof next.paused === 'boolean') {
+      m.paused = next.paused;
+      m.nextCheckAt = m.paused ? null : Date.now() + 500;
+    }
+
+    if (selectionSignature(m) !== beforeSelection) {
+      // Start over from the new selection so the first check after editing does
+      // not notify about text the old selector never looked at. The archive is
+      // kept: silently deleting up to 100 saved versions is worse than keeping
+      // old copies that the UI marks as predating the change.
+      m.current = null;
+      m.rebasedAt = Date.now();
+      m.status = 'pending';
+      m.lastError = null;
+      m.nextCheckAt = m.paused ? null : Date.now();
+    }
+
+    if (!isPausedAll()) {
+      m.nextCheckAt = m.paused ? null : Math.min(m.nextCheckAt || Date.now(), Date.now() + m.intervalSec * 1000);
+    }
+
+    store.save();
+    updateTray();
+    broadcast();
+    return { ok: true };
+  });
+
+  ipcMain.handle('monitor:remove', (_event, id) => {
+    const removed = store.remove(id);
+    updateTray();
+    broadcast();
+    return { ok: removed };
+  });
+
+  ipcMain.handle('monitor:check', (_event, id) => {
+    const m = store.get(id);
+    if (!m) return { ok: false, error: 'That monitor no longer exists.' };
+    m.nextCheckAt = Date.now();
+    store.save();
+    checkMonitor(id);
+    return { ok: true };
+  });
+
+  ipcMain.handle('monitor:preview', async (_event, rawUrl, rawSpec, rawWords) => {
+    const url = sanitizeUrl(rawUrl);
+    if (!url) return { ok: false, error: 'Please enter a valid http:// or https:// address.' };
+
+    // Build the extraction spec the same way a saved monitor is read, so the
+    // Test button understands labelled parts, exclusions and item mode.
+    const fields = rawSpec && typeof rawSpec === 'object' ? rawSpec : { selector: String(rawSpec || '') };
+    if (fields.watchMode === 'items' && !String(fields.selector || '').trim()) {
+      return { ok: false, error: 'Item mode needs a selector for one item, such as a product card.' };
+    }
+    const spec = monitorSpec({
+      selector: String(fields.selector || '').trim(),
+      watchMode: fields.watchMode === 'items' ? 'items' : 'page',
+      extraSelectors: sanitizeSelectors(fields.extraSelectors),
+      excludeSelectors: sanitizeSelectors(fields.excludeSelectors),
+      itemTitleSelector: String(fields.itemTitleSelector || ''),
+      itemPriceSelector: String(fields.itemPriceSelector || ''),
+      settleMs: clampSettle(fields.settleMs),
+      scrollBeforeCapture: !!fields.scrollBeforeCapture,
+      fullPageSnapshot: fields.fullPageSnapshot !== false,
+    });
+
+    const result = await checkUrl(url, spec);
+    if (!result.ok) return result;
+    const text = normalizeText(result.text, { ignoreWords: sanitizeWords(rawWords) });
+    return {
+      ok: true,
+      title: result.title,
+      length: text.length,
+      text: text.slice(0, 4000),
+      itemCount: Array.isArray(result.items) ? result.items.length : 0,
+      waitedMs: result.timing ? result.timing.waitedMs : 0,
+      scrolled: !!(result.timing && result.timing.scrolled),
+      snapshotBytes: result.snapshotHtml ? result.snapshotHtml.length : 0,
+      snapshotError: result.snapshotError || '',
+    };
+  });
+
+  ipcMain.handle('page:title', async (_event, rawUrl) => {
+    const url = sanitizeUrl(rawUrl);
+    if (!url) return { ok: false, title: '', error: 'Enter a valid http:// or https:// address.' };
+    return { ok: true, title: await titleForUrl(url) };
+  });
+
+  ipcMain.handle('picker:open', (_event, rawUrl) => openPicker(rawUrl));
+  ipcMain.handle('picker:open-many', (_event, rawUrl) => openPicker(rawUrl, { multi: true }));
+  ipcMain.handle('picker:open-studio', (_event, rawUrl, initial) =>
+    openPicker(rawUrl, { studio: true, initial: initial || {} })
+  );
+  ipcMain.handle('picker:cancel-current', () => {
+    if (pickerWindow && !pickerWindow.isDestroyed()) pickerWindow.destroy();
+    return { ok: true };
+  });
+
+  // History asks for the heavy page archives once, when it actually opens.
+  ipcMain.handle('history:get', (_event, id) => {
+    const monitor = store.get(id);
+    if (!monitor) return { ok: false, error: 'That monitor no longer exists.' };
+    return {
+      ok: true,
+      current: monitor.current ? Object.assign({}, monitor.current) : null,
+      versions: (monitor.versions || []).map((version) => Object.assign({}, version)),
+    };
+  });
+
+  ipcMain.handle('ollama:set-enabled', (_event, value) => {
+    store.setSetting('ollamaInsights', !!value);
+    store.save();
+    broadcast();
+    return { ok: true, enabled: isOllamaEnabled() };
+  });
+
+  ipcMain.handle('ollama:summarize', async (_event, id) => {
+    if (!isOllamaEnabled()) return { ok: false, error: 'Ollama summaries are turned off. Enable them in Settings → Advanced.' };
+    const m = store.get(id);
+    if (!m) return { ok: false, error: 'That monitor no longer exists.' };
+    if (summarizing.has(id)) return { ok: false, error: 'A summary for this monitor is already running.' };
+
+    const added = m.versions && m.versions.length ? addedPreview(m) : String((m.current && m.current.text) || '');
+    const entry = await summarizeMonitor(m, added);
+    if (!entry) return { ok: false, error: 'Nothing new to summarize yet.' };
+    if (entry.error) return { ok: false, error: entry.error };
+    return { ok: true, summary: entry };
+  });
+
+  ipcMain.handle('app:pause-all', (_event, value) => {
+    setPausedAll(!!value);
+    return { ok: true };
+  });
+
+  ipcMain.handle('app:open-external', (_event, rawUrl) => {
+    const url = sanitizeUrl(rawUrl);
+    if (url) shell.openExternal(url);
+    return { ok: !!url };
+  });
+}
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (ticker) clearInterval(ticker);
+  ticker = null;
+  flushSave();
+});
+
+app.on('will-quit', () => {
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+    tray = null;
+  }
+});

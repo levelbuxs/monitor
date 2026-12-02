@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; img-src 'self' data: https: driftwatch-img:; media-src 'self' data: https:; script-src 'self'; frame-src 'self' data: blob: about:"
+    />
+    <title>Driftwatch</title>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="chrome.css" />
+    <link rel="stylesheet" href="motion.css" />
+    <link rel="stylesheet" href="monitor-form.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path
+              d="M12 2.4c3.5 4.3 6.7 7.8 6.7 11.5A6.7 6.7 0 0 1 12 20.6a6.7 6.7 0 0 1-6.7-6.7C5.3 10.2 8.5 6.7 12 2.4Z"
+              fill="url(#droplet)"
+            />
+            <path d="M9.2 14.1a3 3 0 0 0 2.9 2.9" stroke="#fff" stroke-width="1.5" stroke-linecap="round" />
+            <defs>
+              <linearGradient id="droplet" x1="5.3" y1="3" x2="18.7" y2="20.6" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#3b82f6" />
+                <stop offset="1" stop-color="#6366f1" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1>Driftwatch</h1>
+          <p>Web page change monitor</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="summary" class="summary"></span>
+        <button id="settingsBtn" class="btn btn-ghost btn-sm" type="button" title="Settings">Settings</button>
+        <button id="addBtn" class="btn btn-primary" type="button">
+          <span class="plus" aria-hidden="true">+</span> Add monitor
+        </button>
+      </div>
+      <div class="window-controls" role="group" aria-label="Window controls">
+        <button id="winMin" class="window-btn" type="button" title="Minimize" aria-label="Minimize">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" /></svg>
+        </button>
+        <button id="winMax" class="window-btn" type="button" title="Maximize" aria-label="Maximize">
+          <svg class="icon-max" viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="2" /></svg>
+          <svg class="icon-restore" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 8V6.8A1.8 1.8 0 0 1 9.8 5h7.4A1.8 1.8 0 0 1 19 6.8v7.4a1.8 1.8 0 0 1-1.8 1.8H16" />
+            <rect x="5" y="9" width="10" height="10" rx="1.8" />
+          </svg>
+        </button>
+        <button id="winClose" class="window-btn window-close" type="button" title="Hide Driftwatch to the tray" aria-label="Hide Driftwatch to the tray">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="content">
+      <div id="pausedBanner" class="paused-banner" hidden>
+        <span class="paused-dot" aria-hidden="true"></span>
+        <span>All checks are paused from the tray menu.</span>
+        <button id="resumeAllBtn" class="btn btn-ghost btn-sm" type="button">Resume all</button>
+      </div>
+
+      <section id="list" class="watchlist" aria-live="polite"></section>
+
+      <section id="empty" class="empty" hidden>
+        <div class="empty-inner">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="7" y="9" width="34" height="26" rx="4" stroke="#94a3b8" stroke-width="2" />
+              <path d="M7 17h34" stroke="#94a3b8" stroke-width="2" />
+              <circle cx="12" cy="13" r="1.4" fill="#cbd5e1" />
+              <circle cx="17" cy="13" r="1.4" fill="#cbd5e1" />
+              <path d="M13 23h12M13 28h9" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round" />
+              <path d="M31 22v9M27 26.5h8" stroke="#3b82f6" stroke-width="2.4" stroke-linecap="round" />
+              <path d="M24 39c0 2-1.6 3-3.6 3" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </div>
+          <h2>Nothing watched yet</h2>
+          <p>
+            Add a page and Driftwatch opens it on a schedule, keeps a copy of the text it finds, and tells you the moment
+            that text changes.
+          </p>
+          <div class="samples">
+            <button class="sample" type="button" data-url="https://example.com" data-name="Example page">
+              Try example.com
+            </button>
+            <button
+              class="sample"
+              type="button"
+              data-url="https://news.ycombinator.com"
+              data-name="Hacker News front page"
+              data-selector=".titleline"
+            >
+              Try Hacker News headlines
+            </button>
+          </div>
+          <ul class="empty-tips">
+            <li><strong>Whole page or one part</strong> — add a CSS selector like <code>#price</code> to watch a single block.</li>
+            <li><strong>Checks run while the app is open</strong>, as often as every 10 seconds.</li>
+            <li><strong>Every change is kept</strong> in a version history with a word-level diff.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <div id="modalRoot"></div>
+
+    <script src="diff.js"></script>
+    <script src="app.js"></script>
+    <script src="monitor-form.js"></script>
+  </body>
+</html>
