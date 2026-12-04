@@ -39,11 +39,13 @@ const VERBOSE = ONCE || process.argv.includes('--verbose');
 const SKIP_DIRS = new Set([
   'node_modules', 'dist', '.git', '.freebuff', 'threads', 'build', 'out', '.cache',
 ]);
-// Transient files whose churn should not schedule a sync.
-const SKIP_FILE = /(^\.env($|\.)|\.log$|\.tmp$|\.pid$|~$|^\.DS_Store$)/i;
+// Transient files and likely secrets: never worth a sync.
+const SKIP_FILE = /(^\.env($|\.)|\.log$|\.tmp$|\.pid$|~$|^\.DS_Store$|\.pem$|\.key$|\.p12$|^id_(rsa|ed25519|ecdsa)|^credentials\.json$|^\.npmrc$)/i;
 // Belt-and-braces guard applied to whatever git actually staged.
 const STAGED_GUARD = [
   /^node_modules\//, /^dist\//, /^\.freebuff\//, /^threads\//, /^\.env/, /\.log$/,
+  /\.pem$/, /\.key$/, /\.p12$/, /(^|\/)id_(rsa|ed25519|ecdsa)/i,
+  /(^|\/)credentials\.json$/, /(^|\/)\.npmrc$/,
 ];
 
 const GIT_ENV = {
