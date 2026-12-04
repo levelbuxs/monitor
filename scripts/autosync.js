@@ -231,7 +231,7 @@ function syncOnce(reason) {
     const result = tryGit(['commit', '-m', message]);
     if (!result.ok) {
       log(`commit failed (${reason}): ${oneLine(result.err)}`);
-      return { committed: false, pushed: false };
+      return { committed: false, pushed: false, failed: true };
     }
     committed = true;
     log(`committed ${staged.length} file(s): ${preview}${more}`);
@@ -249,7 +249,8 @@ function syncOnce(reason) {
     return { committed, pushed: false };
   }
 
-  return { committed, pushed: pushWithRecovery(reason) };
+  const pushed = pushWithRecovery(reason);
+  return { committed, pushed, failed: !pushed };
 }
 
 function run(reason) {
@@ -292,7 +293,12 @@ function startWatch() {
 
   watcher.on('error', (error) => log(`watcher error: ${oneLine(error && error.message)}`));
 
-  retryTimer = setInterval(() => run('retry'), RETRY_MS);
+  // One log line per retry tick, so "is auto-sync alive?" can be answered from
+  // the log even when nothing has changed for hours.
+  retryTimer = setInterval(() => {
+    log('alive: heartbeat');
+    run('retry');
+  }, RETRY_MS);
   if (retryTimer.unref) retryTimer.unref();
 
   const shutdown = () => {
@@ -323,6 +329,24 @@ function main() {
     log(`unhandled rejection: ${oneLine(reason)}`);
   });
 
+  // A one-shot sync is a "do it now" command: it has to work while the watcher
+  // is running, so it never takes the single-instance lock and never exits
+  // quietly pretending it ran.
+  if (ONCE) {
+    const branch = tryGit(['rev-parse', '--abbrev-ref', 'HEAD']).out || '(unknown)';
+    log(`autosync once pid=${process.pid} root=${ROOT} branch=${branch}`);
+    const result = syncOnce('manual');
+    if (VERBOSE) {
+      process.stdout.write(
+        result.committed || result.pushed
+          ? `sync done: committed=${result.committed} pushed=${result.pushed}\n`
+          : 'sync done: nothing to commit or push\n',
+      );
+    }
+    if (result.failed) process.exitCode = 1;
+    return;
+  }
+
   if (!acquireLock()) {
     log('another auto-sync watcher is already running; this instance will exit');
     if (VERBOSE) process.stdout.write('Another auto-sync watcher is already running.\n');
@@ -333,19 +357,6 @@ function main() {
   const branch = tryGit(['rev-parse', '--abbrev-ref', 'HEAD']).out || '(unknown)';
   const remote = tryGit(['remote', 'get-url', 'origin']).out || '(none)';
   log(`autosync start pid=${process.pid} root=${ROOT} branch=${branch} remote=${remote} debounce=${DEBOUNCE_MS}ms`);
-
-  if (ONCE) {
-    const result = syncOnce('manual');
-    if (VERBOSE) {
-      process.stdout.write(
-        result.committed || result.pushed
-          ? `sync done: committed=${result.committed} pushed=${result.pushed}\n`
-          : 'sync done: nothing to commit or push\n',
-      );
-    }
-    releaseLock();
-    return;
-  }
 
   run('startup'); // pick up anything left over from the last run
   startWatch();
