@@ -111,26 +111,44 @@ function isAlive(pid) {
   }
 }
 
+// The lock lives in the temp folder first, outside the repo so the watcher can
+// never trigger itself. If temp is unwritable, .git is the fallback: any repo we
+// can commit to can hold that file, and .git is never watched.
+const LOCK_FILES = [PID_FILE, path.join(ROOT, '.git', 'driftwatch-autosync.pid')];
+
+function readLock(file) {
+  try {
+    return Number(fs.readFileSync(file, 'utf8').trim()) || 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
 function acquireLock() {
-  try {
-    const existing = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
+  for (const file of LOCK_FILES) {
+    const existing = readLock(file);
     if (existing && existing !== process.pid && isAlive(existing)) return false;
-  } catch (_) {
-    /* no lock file */
   }
-  try {
-    fs.writeFileSync(PID_FILE, String(process.pid));
-  } catch (_) {
-    /* read-only temp dir: keep running anyway */
+  for (const file of LOCK_FILES) {
+    try {
+      fs.writeFileSync(file, String(process.pid));
+      return true;
+    } catch (_) {
+      /* try the next location */
+    }
   }
+  log('warning: no writable pid lock; running without single-instance protection');
   return true;
 }
 
 function releaseLock() {
-  try {
-    if (Number(fs.readFileSync(PID_FILE, 'utf8').trim()) === process.pid) fs.unlinkSync(PID_FILE);
-  } catch (_) {
-    /* nothing to release */
+  for (const file of LOCK_FILES) {
+    if (readLock(file) !== process.pid) continue;
+    try {
+      fs.unlinkSync(file);
+    } catch (_) {
+      /* already gone */
+    }
   }
 }
 
@@ -238,7 +256,7 @@ function syncOnce(reason) {
   }
 
   const unpushed = Number(tryGit(['rev-list', '--count', 'HEAD', '--not', '--remotes']).out || 0);
-  if (!unpushed) return { committed, pushed: false };
+  if (!unpushed) return { committed, pushed: false, failed: !added.ok };
 
   if (!tryGit(['remote', 'get-url', 'origin']).ok) {
     log(`skip push (${reason}): no origin remote`);
@@ -250,7 +268,7 @@ function syncOnce(reason) {
   }
 
   const pushed = pushWithRecovery(reason);
-  return { committed, pushed, failed: !pushed };
+  return { committed, pushed, failed: !pushed || !added.ok };
 }
 
 function run(reason) {
@@ -337,11 +355,13 @@ function main() {
     log(`autosync once pid=${process.pid} root=${ROOT} branch=${branch}`);
     const result = syncOnce('manual');
     if (VERBOSE) {
-      process.stdout.write(
-        result.committed || result.pushed
-          ? `sync done: committed=${result.committed} pushed=${result.pushed}\n`
-          : 'sync done: nothing to commit or push\n',
-      );
+      if (result.failed) {
+        process.stdout.write('sync done: FAILED - see the log; changes may still be unsynced\n');
+      } else if (result.committed || result.pushed) {
+        process.stdout.write(`sync done: committed=${result.committed} pushed=${result.pushed}\n`);
+      } else {
+        process.stdout.write('sync done: nothing to commit or push\n');
+      }
     }
     if (result.failed) process.exitCode = 1;
     return;
