@@ -206,7 +206,7 @@ function pushWithRecovery(reason) {
 function syncOnce(reason) {
   if (!fs.existsSync(path.join(ROOT, '.git'))) {
     log('skip: no .git directory here');
-    return { committed: false, pushed: false };
+    return { committed: false, pushed: false, skipped: 'no .git directory here' };
   }
 
   // Never commit in the middle of a merge, rebase, cherry-pick or revert.
@@ -214,14 +214,14 @@ function syncOnce(reason) {
   for (const marker of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply']) {
     if (fs.existsSync(path.join(gitDir, marker))) {
       log(`skip (${reason}): git operation in progress (${marker})`);
-      return { committed: false, pushed: false };
+      return { committed: false, pushed: false, skipped: `git operation in progress (${marker})` };
     }
   }
 
   const branch = tryGit(['rev-parse', '--abbrev-ref', 'HEAD']).out;
   if (!branch || branch === 'HEAD') {
     log(`skip (${reason}): detached HEAD`);
-    return { committed: false, pushed: false };
+    return { committed: false, pushed: false, skipped: 'detached HEAD' };
   }
 
   const added = tryGit(['add', '-A']);
@@ -264,7 +264,7 @@ function syncOnce(reason) {
   }
   if (branch !== 'main') {
     log(`kept ${unpushed} commit(s) local (${reason}): branch "${branch}" is not main`);
-    return { committed, pushed: false };
+    return { committed, pushed: false, failed: !added.ok };
   }
 
   const pushed = pushWithRecovery(reason);
@@ -357,13 +357,16 @@ function main() {
     if (VERBOSE) {
       if (result.failed) {
         process.stdout.write('sync done: FAILED - see the log; changes may still be unsynced\n');
+      } else if (result.skipped) {
+        process.stdout.write(`sync skipped: ${result.skipped}\n`);
       } else if (result.committed || result.pushed) {
         process.stdout.write(`sync done: committed=${result.committed} pushed=${result.pushed}\n`);
       } else {
         process.stdout.write('sync done: nothing to commit or push\n');
       }
     }
-    if (result.failed) process.exitCode = 1;
+    // A one-shot that did not actually sync must not report success.
+    if (result.failed || result.skipped) process.exitCode = 1;
     return;
   }
 
