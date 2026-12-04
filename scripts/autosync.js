@@ -16,6 +16,9 @@
  *  - Commit identity/messages are ordinary commits, so history stays readable.
  *  - A failed push (offline, expired token) keeps the commit locally and is
  *    retried on the next change and every few minutes after that.
+ *  - If the remote moved on, it rebases once and retries; a conflicted rebase
+ *    is aborted and left for you rather than forcing anything.
+ *  - Changes that arrive while a sync is running are queued, never dropped.
  *  - Only one watcher can run at a time (pid file in the temp folder).
  *  - Logs live outside the repo so the watcher can never trigger itself.
  */
@@ -47,6 +50,8 @@ const STAGED_GUARD = [
   /\.pem$/, /\.key$/, /\.p12$/, /(^|\/)id_(rsa|ed25519|ecdsa)/i,
   /(^|\/)credentials\.json$/, /(^|\/)\.npmrc$/,
 ];
+// A push the server refused because the remote branch has moved on.
+const REJECTED_PUSH = /non-fast-forward|fetch first|\[rejected\]|failed to push some refs/i;
 
 const GIT_ENV = {
   ...process.env,
@@ -55,6 +60,7 @@ const GIT_ENV = {
 };
 
 let busy = false;
+let pending = false;
 let timer = null;
 let retryTimer = null;
 
@@ -137,6 +143,48 @@ function shouldIgnore(relativePath) {
 
 // ---------------------------------------------------------------- the sync
 
+function pushOnce() {
+  return tryGit(['push', 'origin', 'HEAD:refs/heads/main'], { timeout: 180000 });
+}
+
+/**
+ * Push, and if the remote has moved on, rebase our commits onto it once and try
+ * again. Returns true when the branch is on the remote at the end.
+ */
+function pushWithRecovery(reason) {
+  let push = pushOnce();
+  if (push.ok) {
+    log(`pushed to origin/main (${reason})`);
+    return true;
+  }
+
+  if (!REJECTED_PUSH.test(push.err)) {
+    log(`push failed (${reason}), will retry: ${oneLine(push.err)}`);
+    return false;
+  }
+
+  log(`push rejected (${reason}), fetching and rebasing onto origin/main`);
+  if (!tryGit(['fetch', 'origin', 'main'], { timeout: 120000 }).ok) {
+    log(`fetch failed (${reason}); keeping commits local and retrying later`);
+    return false;
+  }
+
+  const rebase = tryGit(['rebase', '--autostash', 'origin/main'], { timeout: 120000 });
+  if (!rebase.ok) {
+    tryGit(['rebase', '--abort']);
+    log(`rebase conflicted (${reason}); local commits kept for you to resolve`);
+    return false;
+  }
+
+  push = pushOnce();
+  if (push.ok) {
+    log(`pushed to origin/main after rebase (${reason})`);
+    return true;
+  }
+  log(`push failed after rebase (${reason}), will retry: ${oneLine(push.err)}`);
+  return false;
+}
+
 function syncOnce(reason) {
   if (!fs.existsSync(path.join(ROOT, '.git'))) {
     log('skip: no .git directory here');
@@ -158,9 +206,15 @@ function syncOnce(reason) {
     return { committed: false, pushed: false };
   }
 
-  tryGit(['add', '-A']);
+  const added = tryGit(['add', '-A']);
+  if (!added.ok) log(`git add failed (${reason}): ${oneLine(added.err)}`);
 
-  let staged = tryGit(['diff', '--cached', '--name-only']).out.split('\n').filter(Boolean);
+  // If staging failed (index lock, permissions) commit nothing rather than
+  // committing whatever happened to be staged earlier. Pushing still runs.
+  let staged = added.ok
+    ? tryGit(['diff', '--cached', '--name-only']).out.split('\n').filter(Boolean)
+    : [];
+
   const blocked = staged.filter((file) => STAGED_GUARD.some((rule) => rule.test(file)));
   if (blocked.length) {
     for (const file of blocked) tryGit(['reset', '-q', '--', file]);
@@ -195,17 +249,16 @@ function syncOnce(reason) {
     return { committed, pushed: false };
   }
 
-  const push = tryGit(['push', 'origin', 'HEAD:refs/heads/main'], { timeout: 180000 });
-  if (push.ok) {
-    log(`pushed to origin/main (${unpushed} commit(s), ${reason})`);
-    return { committed, pushed: true };
-  }
-  log(`push failed (${reason}), will retry: ${oneLine(push.err)}`);
-  return { committed, pushed: false };
+  return { committed, pushed: pushWithRecovery(reason) };
 }
 
 function run(reason) {
-  if (busy) return;
+  if (busy) {
+    // A change landed while a sync was in flight and the debounce timer has
+    // already fired, so queue a follow-up run instead of dropping it.
+    pending = true;
+    return;
+  }
   busy = true;
   try {
     syncOnce(reason);
@@ -213,6 +266,10 @@ function run(reason) {
     log(`unexpected error (${reason}): ${oneLine(error && error.message)}`);
   } finally {
     busy = false;
+    if (pending) {
+      pending = false;
+      setTimeout(() => run('follow-up'), 250);
+    }
   }
 }
 
@@ -258,6 +315,14 @@ function startWatch() {
 // ---------------------------------------------------------------- entry
 
 function main() {
+  // A background watcher should log a surprise and keep watching, not vanish.
+  process.on('uncaughtException', (error) => {
+    log(`uncaught exception: ${oneLine(error && error.message)}`);
+  });
+  process.on('unhandledRejection', (reason) => {
+    log(`unhandled rejection: ${oneLine(reason)}`);
+  });
+
   if (!acquireLock()) {
     log('another auto-sync watcher is already running; this instance will exit');
     if (VERBOSE) process.stdout.write('Another auto-sync watcher is already running.\n');
