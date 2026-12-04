@@ -20,7 +20,9 @@
     "test:images": "electron test/images-check.js",
     "tray:icon": "node scripts/make-tray-icon.js",
     "verify": "npm test && npm run smoke && npm run test:ui && npm run test:tray && npm run test:app && npm run test:picker && npm run test:picker-multi && npm run test:picker-studio && npm run test:history-app && npm run test:capture && npm run test:images",
-    "build": "electron-packager . Driftwatch --platform=win32 --arch=x64 --out=dist --overwrite --prune --ignore=\"^/(dist|test|scripts|\\.freebuff)\""
+    "build": "electron-packager . Driftwatch --platform=win32 --arch=x64 --out=dist --overwrite --prune --ignore=\"^/(dist|test|scripts|\\.freebuff)\"",
+    "sync": "node scripts/autosync.js",
+    "sync:once": "node scripts/autosync.js --once"
   },
   "license": "MIT",
   "devDependencies": {
