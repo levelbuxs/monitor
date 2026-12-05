@@ -10,7 +10,6 @@ const { PICKER_STUDIO_SCRIPT } = require('./picker-studio-script');
 const { registerImageProtocol, rewriteAndCache, clearImageCache } = require('./images');
 const DiffText = require('./renderer/diff');
 const { addedText, addedItemsText, changedItemsText, addedPartsText } = require('./changes');
-const Ollama = require('./ollama');
 
 const MIN_INTERVAL = 10;
 const MAX_INTERVAL = 30 * 24 * 60 * 60;
@@ -18,7 +17,6 @@ const HISTORY_LIMIT = 1000;
 // Snapshots are the point of the history view, so markup is kept for every
 // version until this budget is reached; only then do the oldest lose their HTML.
 const MAX_STORED_HTML_BYTES = 25 * 1024 * 1024;
-const SUMMARY_HISTORY_LIMIT = 10;
 const MAX_TEXT = 400000;
 const MAX_HTML = 150000;
 // Full-page visual snapshots are much bigger than the extracted text. They are
@@ -40,8 +38,6 @@ let ticker = null;
 let isQuitting = false;
 let trayHintShown = false;
 const inFlight = new Set();
-// Monitors whose change is being summarized by Ollama; one at a time per monitor.
-const summarizing = new Set();
 let saveTimer = null;
 const startHidden = process.argv.includes('--hidden');
 
@@ -323,12 +319,6 @@ function isPausedAll() {
   return !!store.getSetting('pausedAll', false);
 }
 
-// Ollama summaries are an advanced, opt-in feature: off until enabled in
-// Settings → Advanced, and never called while it is off.
-function isOllamaEnabled() {
-  return !!store.getSetting('ollamaInsights', false);
-}
-
 function autostartEnabled() {
   try {
     return !!app.getLoginItemSettings().openAtLogin;
@@ -541,8 +531,6 @@ function publicState() {
     monitors: store.all().map(lightMonitor),
     checking: Array.from(inFlight),
     pausedAll: isPausedAll(),
-    ollamaEnabled: isOllamaEnabled(),
-    ollamaKey: isOllamaEnabled() && Ollama.keyPresent(),
     now: Date.now(),
   };
 }
@@ -748,7 +736,6 @@ async function checkMonitor(id) {
           }
         }
         notifyChange(monitor, added);
-        summarizeMonitor(monitor, added);
       }
     } else {
       monitor.status = 'ok';
@@ -776,29 +763,6 @@ async function checkMonitor(id) {
   scheduleSave();
   updateTray();
   broadcast();
-}
-
-// Asks Ollama's cloud model for a short plain-text summary of a change. Runs in
-// the main process so OLLAMA_API_KEY never reaches the window.
-async function summarizeMonitor(monitor, added) {
-  if (!isOllamaEnabled()) return null;
-  if (!added || summarizing.has(monitor.id)) return null;
-
-  summarizing.add(monitor.id);
-  const result = await Ollama.summarizeChange({ name: monitor.name, url: monitor.url, added: added });
-  summarizing.delete(monitor.id);
-
-  const target = store.get(monitor.id);
-  if (!target || !result.ok) return result.ok ? null : { monitorId: monitor.id, error: result.error };
-
-  const entry = { at: Date.now(), text: result.text, model: Ollama.MODEL };
-  if (!Array.isArray(target.summaries)) target.summaries = [];
-  target.summaries.unshift(entry);
-  target.summaries = target.summaries.slice(0, SUMMARY_HISTORY_LIMIT);
-
-  scheduleSave();
-  broadcast();
-  return entry;
 }
 
 // What was added since the previous version; removals are deliberately ignored.
@@ -1275,26 +1239,6 @@ function registerIpc() {
       current: monitor.current ? Object.assign({}, monitor.current) : null,
       versions: (monitor.versions || []).map((version) => Object.assign({}, version)),
     };
-  });
-
-  ipcMain.handle('ollama:set-enabled', (_event, value) => {
-    store.setSetting('ollamaInsights', !!value);
-    store.save();
-    broadcast();
-    return { ok: true, enabled: isOllamaEnabled() };
-  });
-
-  ipcMain.handle('ollama:summarize', async (_event, id) => {
-    if (!isOllamaEnabled()) return { ok: false, error: 'Ollama summaries are turned off. Enable them in Settings → Advanced.' };
-    const m = store.get(id);
-    if (!m) return { ok: false, error: 'That monitor no longer exists.' };
-    if (summarizing.has(id)) return { ok: false, error: 'A summary for this monitor is already running.' };
-
-    const added = m.versions && m.versions.length ? addedPreview(m) : String((m.current && m.current.text) || '');
-    const entry = await summarizeMonitor(m, added);
-    if (!entry) return { ok: false, error: 'Nothing new to summarize yet.' };
-    if (entry.error) return { ok: false, error: entry.error };
-    return { ok: true, summary: entry };
   });
 
   ipcMain.handle('app:pause-all', (_event, value) => {

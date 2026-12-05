@@ -9,7 +9,6 @@ const els = {
   empty: document.getElementById('empty'),
   summary: document.getElementById('summary'),
   addBtn: document.getElementById('addBtn'),
-  settingsBtn: document.getElementById('settingsBtn'),
   modalRoot: document.getElementById('modalRoot'),
   banner: document.getElementById('pausedBanner'),
   resumeAll: document.getElementById('resumeAllBtn'),
@@ -692,65 +691,6 @@ document.addEventListener('keydown', (event) => {
 // watchlist. It uses these two helpers for the shared overlay and focus lock.
 window.DriftwatchUI = { open: showModal, close: closeModal };
 
-/* ----------------------------------------------------------------- settings */
-
-// Settings is opened from the top bar, so it lives at module scope (the history
-// screen's helpers are not available before a history has been opened).
-function openSettings() {
-  const panel = el('div', 'modal form-modal settings-modal');
-  const enabled = !!state.ollamaEnabled;
-
-  panel.innerHTML = `
-    <header class="modal-head">
-      <div class="modal-head-text">
-        <h2>Settings</h2>
-        <p class="sub">Optional extras, kept off until you turn them on.</p>
-      </div>
-      <button class="icon-btn" type="button" data-close title="Close">✕</button>
-    </header>
-    <div class="form">
-      <div class="settings-group">
-        <label class="check">
-          <input id="s-ollama" type="checkbox" ${enabled ? 'checked' : ''} />
-          <span><strong>AI change summaries (Ollama cloud)</strong>
-            <small>Ask glm-5.3-flash to summarize each alert and add a “Summarize with Ollama” button to the change history.</small>
-          </span>
-        </label>
-        <div class="advanced">
-          <p class="settings-note" data-note></p>
-        </div>
-      </div>
-    </div>
-    <footer class="modal-foot">
-      <span class="spacer"></span>
-      <button type="button" class="btn" data-close>Done</button>
-    </footer>
-  `;
-
-  const toggle = panel.querySelector('#s-ollama');
-  const note = panel.querySelector('[data-note]');
-
-  function drawNote() {
-    if (!toggle.checked) {
-      note.textContent = 'Off. No requests are sent to Ollama and nothing is summarized.';
-      return;
-    }
-    note.textContent = state.ollamaKey
-      ? 'On. Changes that pass your alert rules are summarized in the main process; the key stays out of the window.'
-      : 'On, but OLLAMA_API_KEY is empty in the .env file in the app folder. Add your key, then restart Driftwatch.';
-  }
-
-  toggle.addEventListener('change', async () => {
-    const result = await bridge.setOllamaEnabled(toggle.checked);
-    state = Object.assign({}, state, { ollamaEnabled: !!(result && result.enabled) });
-    drawNote();
-  });
-
-  panel.querySelectorAll('[data-close]').forEach((node) => node.addEventListener('click', closeModal));
-  drawNote();
-  showModal(panel);
-}
-
 /* ------------------------------------------------------------------ history */
 
 function openHistory(id) {
@@ -1097,43 +1037,6 @@ function openHistory(id) {
     return pane;
   }
 
-  // The latest Ollama summary for this monitor, or a hint when the key is missing.
-  function summaryBox(monitor) {
-    const note = el('div', 'pane-summary');
-    const latest = monitor.summaries && monitor.summaries[0];
-    if (latest) {
-      note.append(
-        el('span', 'summary-label', 'Ollama · ' + (latest.model || 'glm-5.3-flash')),
-        el('p', null, latest.text)
-      );
-    } else if (!state.ollamaKey) {
-      note.append(
-        el('span', 'summary-label', 'Ollama'),
-        el('p', null, 'Add OLLAMA_API_KEY to the .env file in the app folder, then restart Driftwatch to get summaries of changes.')
-      );
-    }
-    note.hidden = !latest && !!state.ollamaKey;
-    return note;
-  }
-
-  function summaryButton(monitor, note) {
-    const btn = button('Summarize with Ollama', 'btn btn-ghost', async () => {
-      btn.disabled = true;
-      btn.textContent = 'Asking Ollama…';
-      const result = await bridge.summarize(monitor.id);
-      btn.disabled = false;
-      btn.textContent = 'Summarize with Ollama';
-      note.hidden = false;
-      note.classList.toggle('is-error', !result.ok);
-      note.replaceChildren(
-        el('span', 'summary-label', result.ok ? 'Ollama · ' + (result.summary.model || 'glm-5.3-flash') : 'Ollama'),
-        el('p', null, result.ok ? result.summary.text : result.error || 'Could not summarize this change.')
-      );
-    });
-    btn.title = 'Ask the glm-5.3-flash cloud model what this change means';
-    return btn;
-  }
-
   function draw(force) {
     const monitor = monitorNow();
     const versions = versionsOf(monitor);
@@ -1147,8 +1050,6 @@ function openHistory(id) {
       selectedIndex(versions),
       viewMode,
       showRemoved ? 'removed' : '',
-      state.ollamaEnabled ? 'ollama' : '',
-      (monitor.summaries && monitor.summaries[0] && monitor.summaries[0].text) || '',
       (monitor.current && monitor.current.snapshotError) || '',
       (monitor.current && monitor.current.snapshotTruncated ? 'trimmed' : ''),
       (monitor.current && monitor.current.snapshotCssSkipped ? 'css-limited' : ''),
@@ -1172,16 +1073,12 @@ function openHistory(id) {
     if (!force && nextSignature === signature && panel.isConnected) return;
     signature = nextSignature;
 
-    const enabled = !!state.ollamaEnabled;
-    const note = enabled ? summaryBox(monitor) : null;
 
     const foot = el('footer', 'modal-foot');
     foot.append(button('Check now', 'btn btn-ghost', () => bridge.checkNow(id)));
-    if (note) foot.append(summaryButton(monitor, note));
     foot.append(el('span', 'spacer'), button('Close', 'btn', closeModal));
 
     panel.replaceChildren(buildHeader(monitor), el('div', 'history-grid'));
-    if (note) panel.append(note);
     panel.append(foot);
     const grid = panel.querySelector('.history-grid');
     if (versions.length > 0) {
@@ -1270,7 +1167,6 @@ function applyWindowChrome(next) {
 }
 
 els.addBtn.addEventListener('click', () => window.DriftwatchForm.open(null));
-els.settingsBtn.addEventListener('click', openSettings);
 els.resumeAll.addEventListener('click', () => bridge.setPausedAll(false));
 if (els.winMin) els.winMin.addEventListener('click', () => bridge.windowMinimize());
 if (els.winMax) els.winMax.addEventListener('click', () => bridge.windowToggleMaximize());

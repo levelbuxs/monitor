@@ -23,8 +23,6 @@ contextBridge.exposeInMainWorld('api', {
   pickElements: (url) => ipcRenderer.invoke('picker:open-many', url),
   pickPage: (url, initial) => ipcRenderer.invoke('picker:open-studio', url, initial),
   cancelPicker: () => ipcRenderer.invoke('picker:cancel-current'),
-  summarize: (id) => ipcRenderer.invoke('ollama:summarize', id),
-  setOllamaEnabled: (value) => ipcRenderer.invoke('ollama:set-enabled', value),
   setPausedAll: (value) => ipcRenderer.invoke('app:pause-all', value),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
 
