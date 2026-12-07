@@ -9,7 +9,7 @@ Driftwatch keeps two kinds of version checkpoints:
 
 ## Current version
 
-**v1.0.2** — optional domain rate limiting, check log health, and webhook alerts, all toggleable from the UI.
+**v1.0.3** — concurrent checking (1-10 pages at once, default 3), background page pool, notification center (sound + taskbar + instant page open + coming-soon methods), reserved monetization stubs. Built on v1.0.2 optional modules and v1.0.1 retention + checkpointing.
 
 ## Reverting
 
