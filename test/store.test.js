@@ -11,6 +11,7 @@ const file = path.join(dir, 'monitors.json');
 const store = new Store(file);
 assert.deepStrictEqual(store.all(), []);
 assert.strictEqual(store.get('nope'), null);
+assert.strictEqual(store.getSetting('historyDays', null), 7, 'history retention defaults to 7 days');
 
 // 2. adding a monitor persists it and fills defaults
 const added = store.add({ name: 'Tickets', url: 'https://example.com/tickets', selector: '#price', intervalSec: 60 });
@@ -44,10 +45,26 @@ assert.strictEqual(again.current.text, 'Price: $42');
 assert.strictEqual(again.versions.length, 1);
 assert.strictEqual(again.changes, 1);
 
-// 5. corrupt files do not crash the app
+// 5. a corrupt primary file is preserved and the backup is recovered
+const backupFile = file + '.bak';
+fs.writeFileSync(file, '{ not json');
+const recovered = new Store(file);
+assert.ok(recovered.get(added.id), 'a valid backup should be recovered');
+assert.strictEqual(recovered.get(added.id).current.text, 'Price: $42');
+assert.ok(
+  fs.readdirSync(dir).some((name) => name.startsWith('monitors.json.corrupt-')),
+  'the unreadable primary must be preserved'
+);
+
+// Without a backup the app still starts empty instead of crashing.
+fs.rmSync(backupFile, { force: true });
 fs.writeFileSync(file, '{ not json');
 const broken = new Store(file);
 assert.deepStrictEqual(broken.all(), []);
+assert.ok(
+  fs.readdirSync(dir).filter((name) => name.startsWith('monitors.json.corrupt-')).length >= 2,
+  'each unreadable primary is preserved'
+);
 
 // 6. removal works and is persisted
 broken.add({ name: 'A', url: 'https://example.com', intervalSec: 300 });

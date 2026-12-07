@@ -17,9 +17,11 @@ const els = {
   winClose: document.getElementById('winClose'),
 };
 
-let state = { monitors: [], checking: [] };
+let state = { monitors: [], checking: [], historyDays: 7 };
 let activeOverlay = null;
 let historyRefresh = null;
+
+const HISTORY_DAYS = [7, 14, 30];
 
 const INTERVALS = [
   { v: 10, s: '10s', l: '10 seconds' },
@@ -51,6 +53,28 @@ function fmtInterval(sec) {
   if (n < 3600) return Math.round(n / 60) + ' min';
   if (n < 86400) return Math.round(n / 3600) + ' h';
   return Math.round(n / 86400) + ' d';
+}
+
+function currentHistoryDays() {
+  const days = Number(state.historyDays);
+  return HISTORY_DAYS.indexOf(days) !== -1 ? days : 7;
+}
+
+// setHistoryDays may return the new setting, the whole state, or just an ok
+// flag. Fall back to the clicked value when the result does not name a day.
+function historyDaysFromResult(result, fallback) {
+  if (typeof result === 'number' || typeof result === 'string') {
+    const days = Number(result);
+    if (HISTORY_DAYS.indexOf(days) !== -1) return days;
+  }
+  if (result && typeof result === 'object') {
+    const candidates = [result.historyDays, result.days, result.value];
+    for (const candidate of candidates) {
+      const days = Number(candidate);
+      if (HISTORY_DAYS.indexOf(days) !== -1) return days;
+    }
+  }
+  return fallback;
 }
 
 function fmtRel(ts) {
@@ -363,21 +387,138 @@ function buildPageCopy(monitor, current, older) {
 
 /* ---------------------------------------------------------------- watchlist */
 
+// Rows are reused across state broadcasts. Only a row whose visible data
+// changed is rebuilt, which keeps focus, hover and the page's paint work small
+// when a check updates one monitor out of many.
+const rowCache = new Map();
+let renderFrame = 0;
+
+function versionSignature(version) {
+  if (!version) return null;
+  // Do not put text, item titles or part text in the signature: those payloads
+  // can be hundreds of KB. The stored hash changes whenever the extracted
+  // content changes, and length/counts catch a rewritten legacy snapshot.
+  return [
+    version.at || 0,
+    version.hash || '',
+    String(version.text || '').length,
+    (version.items || []).length,
+    (version.parts || []).length,
+  ];
+}
+
+// Only the fields monitorRow/previewDiff read belong here. Capture settings
+// (settle, scroll, snapshot) and notification options do not affect the row.
+function monitorRowSignature(monitor, checking) {
+  const conditions = monitor.conditions || {};
+  return JSON.stringify([
+    monitor.name || '',
+    monitor.url || '',
+    monitor.selector || '',
+    monitor.watchMode || '',
+    monitor.extraSelectors || [],
+    monitor.excludeSelectors || [],
+    monitor.itemTitleSelector || '',
+    monitor.itemPriceSelector || '',
+    Number(monitor.intervalSec) || 0,
+    !!monitor.paused,
+    monitor.ignoreWords || [],
+    [
+      conditions.words || [],
+      conditions.pattern || '',
+      Number(conditions.minAddedChars) || 0,
+    ],
+    monitor.status || '',
+    Number(monitor.changes) || 0,
+    monitor.lastCheckAt || 0,
+    monitor.nextCheckAt || 0,
+    monitor.rebasedAt || 0,
+    versionSignature(monitor.current),
+    versionSignature(monitor.versions && monitor.versions[0]),
+    (monitor.versions || []).length,
+    checking ? 1 : 0,
+    monitor.lastError || '',
+  ]);
+}
+
+function reconcileRows(monitors) {
+  const seen = new Set();
+  const order = [];
+
+  monitors.forEach((monitor) => {
+    seen.add(monitor.id);
+    const checking = (state.checking || []).indexOf(monitor.id) !== -1;
+    const signature = monitorRowSignature(monitor, checking);
+    let entry = rowCache.get(monitor.id);
+
+    if (!entry || entry.signature !== signature) {
+      if (entry && entry.node.parentNode === els.list) entry.node.remove();
+      entry = { node: monitorRow(monitor), signature };
+      rowCache.set(monitor.id, entry);
+    }
+
+    order.push(entry.node);
+  });
+
+  for (const [id, entry] of rowCache) {
+    if (seen.has(id)) continue;
+    if (entry.node.parentNode === els.list) entry.node.remove();
+    rowCache.delete(id);
+  }
+
+  // Walk the target order and move only misplaced nodes. insertBefore keeps
+  // nodes that are already in the right place untouched.
+  let cursor = els.list.firstElementChild;
+  order.forEach((node) => {
+    if (node === cursor) {
+      cursor = cursor.nextElementSibling;
+      return;
+    }
+    els.list.insertBefore(node, cursor);
+  });
+}
+
 function render() {
   const monitors = state.monitors || [];
   els.banner.hidden = !state.pausedAll;
   els.empty.hidden = monitors.length > 0;
   els.list.hidden = monitors.length === 0;
-  els.list.replaceChildren(...monitors.map(monitorRow));
+  reconcileRows(monitors);
 
   const totalChanges = monitors.reduce((sum, m) => sum + (m.changes || 0), 0);
   const running = monitors.filter((m) => !m.paused).length;
-  els.summary.textContent =
+  const summary =
     monitors.length === 0
       ? ''
       : monitors.length + (monitors.length === 1 ? ' monitor' : ' monitors') +
         ' · ' + running + ' on' + ' · ' + totalChanges + (totalChanges === 1 ? ' change' : ' changes') + ' recorded';
+
+  if (els.summary.textContent !== summary) els.summary.textContent = summary;
 }
+
+function paintState() {
+  render();
+  // The history dialog keeps its own change check, so this is cheap when the
+  // update did not touch the open monitor.
+  if (historyRefresh) historyRefresh();
+}
+
+function scheduleRender() {
+  if (renderFrame) return;
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = 0;
+    paintState();
+  });
+}
+
+function renderNow() {
+  if (renderFrame) {
+    cancelAnimationFrame(renderFrame);
+    renderFrame = 0;
+  }
+  paintState();
+}
+
 
 function addedItems(monitor) {
   const previousItems = (monitor.versions && monitor.versions[0] && monitor.versions[0].items) || [];
@@ -610,7 +751,12 @@ function monitorRow(monitor) {
   const actions = el('div', 'row-actions');
   actions.append(
     button('History', 'link-btn', () => openHistory(monitor.id)),
-    button('Edit', 'link-btn', () => window.DriftwatchForm.open(monitor)),
+    button('Edit', 'link-btn', () => {
+      // The cached row intentionally ignores settings it does not display, so
+      // hand the form the newest copy of the monitor rather than this closure.
+      const latest = (state.monitors || []).find((entry) => entry.id === monitor.id) || monitor;
+      window.DriftwatchForm.open(latest);
+    }),
     button('Delete', 'link-btn danger', () => deleteMonitor(monitor))
   );
 
@@ -745,7 +891,10 @@ function openHistory(id) {
         snapshotMode: version.snapshotMode || '',
       })
     );
-    return versions;
+    // Lightweight broadcasts may truncate older text. Once history:get has
+    // returned a copy, swap its full text in by version key so the rail, the
+    // selected snapshot and the Changes diff all read the saved version.
+    return versions.map((version) => fullVersion(version) || version);
   }
 
   function versionKey(version) {
@@ -816,7 +965,32 @@ function openHistory(id) {
     const title = el('div', 'head-line');
     const link = button('Open live page ↗', 'btn btn-ghost btn-sm', () => bridge.openExternal(monitor.url));
     title.append(el('h2', null, 'Page history'), link);
-    text.append(title, sub);
+
+    const retention = el('div', 'history-retention');
+    retention.title = 'Applies to every monitor. Older snapshots are removed automatically.';
+    retention.append(el('span', 'retention-label', 'Keep history'));
+    const options = el('div', 'retention-options');
+    options.setAttribute('role', 'group');
+    options.setAttribute('aria-label', 'Keep history');
+    const days = currentHistoryDays();
+    HISTORY_DAYS.forEach((value) => {
+      const active = value === days;
+      const option = button(
+        value + ' days',
+        'retention-option' + (active ? ' is-active' : ''),
+        () => chooseHistoryDays(value)
+      );
+      option.dataset.days = String(value);
+      option.setAttribute('aria-pressed', active ? 'true' : 'false');
+      option.title = 'Keep ' + value + ' days of snapshots';
+      options.append(option);
+    });
+    retention.append(
+      options,
+      el('span', 'retention-note', 'Applies to every monitor. Older snapshots are removed automatically.')
+    );
+
+    text.append(title, sub, retention);
 
     const close = el('button', 'icon-btn', '✕');
     close.type = 'button';
@@ -824,6 +998,29 @@ function openHistory(id) {
     close.addEventListener('click', closeModal);
     head.append(text, close);
     return head;
+  }
+
+  function chooseHistoryDays(days) {
+    const apply = (result) => {
+      state = Object.assign({}, state, { historyDays: historyDaysFromResult(result, days) });
+      if (panel.isConnected) draw(true);
+    };
+
+    try {
+      if (!bridge.setHistoryDays) {
+        apply(days);
+        return;
+      }
+      const pending = bridge.setHistoryDays(days);
+      if (pending && typeof pending.then === 'function') {
+        pending.then(apply, () => apply(days));
+      } else {
+        apply(pending);
+      }
+    } catch (error) {
+      // A failed preference write must not take the history dialog down.
+      apply(days);
+    }
   }
 
   function buildList(monitor, versions) {
@@ -977,8 +1174,10 @@ function openHistory(id) {
 
   function buildChanges(monitor, versions) {
     const index = selectedIndex(versions);
-    const current = versions[index];
-    const older = versions[index + 1];
+    // Read the hydrated copies: state broadcasts only carry a short text
+    // preview for older snapshots, and a diff must compare the saved text.
+    const current = fullVersion(versions[index]) || versions[index];
+    const older = versions[index + 1] ? fullVersion(versions[index + 1]) : undefined;
     const wrap = el('div', 'changes-view');
 
     const head = el('div', 'pane-head-row');
@@ -1046,6 +1245,7 @@ function openHistory(id) {
     const nextSignature = [
       monitor.name,
       monitor.url,
+      state.historyDays,
       versions.length,
       selectedIndex(versions),
       viewMode,
@@ -1187,15 +1387,14 @@ els.empty.querySelectorAll('.sample').forEach((sample) => {
 
 bridge.onState((next) => {
   state = next;
-  render();
-  if (historyRefresh) historyRefresh();
+  renderNow();
 });
 
 bridge.onOpenMonitor((id) => openHistory(id));
 
 bridge.getState().then((next) => {
   state = next;
-  render();
+  renderNow();
 });
 
 setInterval(updateTimes, 1000);

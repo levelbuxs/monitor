@@ -5,3 +5,5 @@ dist/
 .env.local
 .freebuff/
 threads/
+releases/*.exe
+versions/*.zip

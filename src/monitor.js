@@ -53,10 +53,13 @@ function normalizeSpec(spec) {
       settleMs: SETTLE_MS,
       scroll: false,
       snapshot: false,
+      knownHash: '',
+      knownHashOptions: { ignoreNumbers: false, ignoreWords: [] },
     };
   }
 
   const rawParts = Array.isArray(spec.parts) && spec.parts.length ? spec.parts : [{ selector: '' }];
+  const hashOptions = spec.knownHashOptions && typeof spec.knownHashOptions === 'object' ? spec.knownHashOptions : {};
   return {
     parts: rawParts.map((part) => ({
       selector: String((part && part.selector) || ''),
@@ -71,13 +74,32 @@ function normalizeSpec(spec) {
     settleMs: clampSettle(spec.settleMs),
     scroll: !!spec.scroll,
     snapshot: !!spec.snapshot,
+    knownHash: String(spec.knownHash || ''),
+    knownHashOptions: {
+      ignoreNumbers: !!hashOptions.ignoreNumbers,
+      ignoreWords: (Array.isArray(hashOptions.ignoreWords) ? hashOptions.ignoreWords : [])
+        .map((entry) => String(entry == null ? '' : entry).trim())
+        .filter(Boolean),
+    },
   };
 }
 
 function extractorSource(spec) {
   const normalized = normalizeSpec(spec);
+  // The previous check's text hash is bookkeeping for this side of the app and
+  // must never be serialized into the page's extraction script.
+  const pageSpec = {
+    parts: normalized.parts,
+    exclude: normalized.exclude,
+    mode: normalized.mode,
+    itemTitleSelector: normalized.itemTitleSelector,
+    itemPriceSelector: normalized.itemPriceSelector,
+    settleMs: normalized.settleMs,
+    scroll: normalized.scroll,
+    snapshot: normalized.snapshot,
+  };
   return `(() => {
-    const spec = ${JSON.stringify(normalized)};
+    const spec = ${JSON.stringify(pageSpec)};
     const parts = spec.parts && spec.parts.length ? spec.parts : [{ selector: '', label: '' }];
     const exclude = spec.exclude || [];
 
@@ -775,7 +797,12 @@ function loadAndExtract(url, spec) {
       let snapshotHtml = '';
       let snapshotError = '';
       let snapshotCssSkipped = false;
-      if (options.snapshot) {
+      // Serializing a full page is the expensive part of a check. When the
+      // watched text is unchanged, the previous copy is still accurate, so the
+      // caller's known hash lets this check skip that work entirely.
+      const textHash = hashText(normalizeText(String(ready.text || ''), options.knownHashOptions));
+      const snapshotSkipped = !!(options.snapshot && options.knownHash && textHash === options.knownHash);
+      if (options.snapshot && !snapshotSkipped) {
         try {
           const snap = await withTimeout(runInPage(wc, snapshotSource()), SNAPSHOT_TIMEOUT_MS, 'copying the page took too long');
           if (snap && snap.ok) {
@@ -800,7 +827,13 @@ function loadAndExtract(url, spec) {
         snapshotHtml,
         snapshotError,
         snapshotCssSkipped,
-        timing: { waitedMs: options.settleMs, scrolled: options.scroll, snapshotBytes: snapshotHtml.length },
+        snapshotSkipped,
+        timing: {
+          waitedMs: options.settleMs,
+          scrolled: options.scroll,
+          snapshotBytes: snapshotHtml.length,
+          snapshotSkipped,
+        },
       });
     };
 

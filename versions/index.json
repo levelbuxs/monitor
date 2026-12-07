@@ -1,0 +1,11 @@
+[
+  {
+    "version": "1.0.0",
+    "tag": "v1.0.0",
+    "createdAt": "2026-12-07T00:20:11.018Z",
+    "source": "versions/Driftwatch-v1.0.0-source.zip",
+    "sourceSha256": "cf898b221027e12b253dae49a00f569249cfe626ec118b764ad195a4147fb995",
+    "portable": "releases/Driftwatch-v1.0.0-portable.exe",
+    "portableSha256": "16c55fe20335166d0436cd6098cdce508dbe6fc1ee78d81a9966d96dd4ce8c71"
+  }
+]

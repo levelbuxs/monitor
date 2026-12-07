@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('api', {
   setPausedAll: (value) => ipcRenderer.invoke('app:pause-all', value),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
 
+  setHistoryDays: (days) => ipcRenderer.invoke('app:set-history-days', days),
+
   onState: (callback) => {
     const handler = (_event, next) => callback(next);
     ipcRenderer.on('state:update', handler);

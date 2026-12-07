@@ -139,7 +139,7 @@ const calls = [];
 const listeners = [];
 const windowListeners = [];
 let windowMaximized = false;
-let state = { monitors, checking: [], pausedAll: true, now: Date.now() };
+let state = { monitors, checking: [], pausedAll: true, historyDays: 7, now: Date.now() };
 
 const windowState = () => ({ maximized: windowMaximized });
 
@@ -250,6 +250,12 @@ contextBridge.exposeInMainWorld('api', {
     state = Object.assign({}, state, { pausedAll: !!value });
     listeners.forEach((listener) => listener(state));
     return { ok: true };
+  },
+  setHistoryDays: async (days) => {
+    calls.push({ type: 'history-days', days });
+    state = Object.assign({}, state, { historyDays: days });
+    listeners.forEach((listener) => listener(state));
+    return { ok: true, historyDays: days };
   },
   setSnapshotError: async (message) => {
     if (monitors[2] && monitors[2].current) monitors[2].current.snapshotError = String(message || '');

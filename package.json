@@ -1,13 +1,13 @@
 {
   "name": "driftwatch",
   "productName": "Driftwatch",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Desktop web page change monitor with selector tracking, schedules, version history and notifications",
   "main": "src/main.js",
   "private": true,
   "scripts": {
     "start": "electron .",
-    "test": "node test/diff.test.js && node test/store.test.js && node test/normalize.test.js && node test/changes.test.js && node test/window-shape.test.js",
+    "test": "node test/diff.test.js && node test/store.test.js && node test/history.test.js && node test/normalize.test.js && node test/changes.test.js && node test/window-shape.test.js",
     "smoke": "electron test/smoke.js",
     "test:ui": "electron test/renderer-check.js",
     "test:tray": "electron test/tray-check.js",
@@ -23,6 +23,8 @@
     "build": "electron-packager . Driftwatch --platform=win32 --arch=x64 --out=dist --overwrite --prune --ignore=\"^/(dist|test|scripts|\\.freebuff)\"",
     "dist": "electron-builder --win portable",
     "dist:installer": "electron-builder --win nsis",
+    "checkpoint": "node scripts/checkpoint.js",
+    "release": "npm run dist && npm run checkpoint",
     "sync": "node scripts/autosync.js",
     "sync:once": "node scripts/autosync.js --once"
   },
@@ -35,6 +37,8 @@
   "build": {
     "appId": "com.levelbuxs.driftwatch",
     "productName": "Driftwatch",
+    "artifactName": "Driftwatch-${version}-portable.${ext}",
+    "npmRebuild": false,
     "files": [
       "src/**/*",
       "assets/**/*",

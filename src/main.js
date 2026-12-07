@@ -3,6 +3,13 @@ const path = require('node:path');
 const os = require('node:os');
 const { roundedWindowRects, windowShapeForBounds } = require('./window-shape');
 const Store = require('./store');
+const {
+  HISTORY_LIMIT,
+  HISTORY_DAYS_DEFAULT,
+  HISTORY_DAYS_OPTIONS,
+  normalizeHistoryDays,
+  pruneVersions,
+} = require('./history');
 const { checkUrl, normalizeText, hashText, parsePartLine, titleForUrl, cancelTitleRead, USER_AGENT } = require('./monitor');
 const { PICKER_SCRIPT } = require('./picker-script');
 const { MULTI_PICKER_SCRIPT } = require('./picker-multi-script');
@@ -13,20 +20,14 @@ const { addedText, addedItemsText, changedItemsText, addedPartsText } = require(
 
 const MIN_INTERVAL = 10;
 const MAX_INTERVAL = 30 * 24 * 60 * 60;
-const HISTORY_LIMIT = 1000;
-// Snapshots are the point of the history view, so markup is kept for every
-// version until this budget is reached; only then do the oldest lose their HTML.
-const MAX_STORED_HTML_BYTES = 25 * 1024 * 1024;
 const MAX_TEXT = 400000;
 const MAX_HTML = 150000;
-// Full-page visual snapshots are much bigger than the extracted text. They are
-// kept per version until this budget is used, then the oldest lose their page
-// image while their text and watched-content markup stay.
 const MAX_SNAPSHOT = 4000000;
-const MAX_STORED_SNAPSHOT_BYTES = 30 * 1024 * 1024;
 const DEFAULT_SETTLE_MS = 5000;
 const MAX_PART_TEXT = 60000;
+const LIGHT_TEXT_PREVIEW = 240;
 const SAVE_DEBOUNCE_MS = 400;
+const BROADCAST_DEBOUNCE_MS = 100;
 const TICK_MS = 1000;
 
 let mainWindow = null;
@@ -39,9 +40,10 @@ let isQuitting = false;
 let trayHintShown = false;
 const inFlight = new Set();
 let saveTimer = null;
+let broadcastTimer = null;
 const startHidden = process.argv.includes('--hidden');
 
-app.setAppUserModelId('com.driftwatch.app');
+app.setAppUserModelId('com.levelbuxs.driftwatch');
 
 const hasLock = app.requestSingleInstanceLock();
 if (!hasLock) {
@@ -67,6 +69,9 @@ function start() {
   screen.on('display-added', scheduleWindowShape);
   screen.on('display-removed', scheduleWindowShape);
   store = new Store(path.join(app.getPath('userData'), 'monitors.json'));
+  // Retention is applied before the first save so the backup keeps the
+  // pre-prune file.
+  pruneAllMonitors();
   registerImageProtocol();
   registerIpc();
   createWindow();
@@ -76,7 +81,7 @@ function start() {
   store.all().forEach((m, i) => {
     m.nextCheckAt = m.paused ? null : now + 1200 + i * 900;
   });
-  store.save();
+  scheduleSave();
 
   ticker = setInterval(tick, TICK_MS);
 }
@@ -319,6 +324,18 @@ function isPausedAll() {
   return !!store.getSetting('pausedAll', false);
 }
 
+function historyDays() {
+  return normalizeHistoryDays(
+    store ? store.getSetting('historyDays', HISTORY_DAYS_DEFAULT) : HISTORY_DAYS_DEFAULT
+  );
+}
+
+function pruneAllMonitors(days) {
+  if (!store) return;
+  const limit = days === undefined ? historyDays() : days;
+  store.all().forEach((monitor) => pruneVersions(monitor, limit));
+}
+
 function autostartEnabled() {
   try {
     return !!app.getLoginItemSettings().openAtLogin;
@@ -354,40 +371,22 @@ function flushSave() {
   if (store) store.save();
 }
 
+// State pushes are coalesced: a check start and its completion often land in
+// the same second, and publicState serializes every monitor.
+function scheduleBroadcast() {
+  if (broadcastTimer) return;
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    broadcast();
+  }, BROADCAST_DEBOUNCE_MS);
+}
+
 // Truncating at a tag boundary keeps the stored snapshot parseable and avoids
 // ending halfway through an element when a page is very large.
 function capHtml(html, max) {
   if (html.length <= max) return html;
   const boundary = html.lastIndexOf('>', max);
   return boundary > max * 0.6 ? html.slice(0, boundary + 1) : html.slice(0, max);
-}
-
-function pruneVersions(monitor) {
-  let htmlBytes = monitor.current && monitor.current.html ? monitor.current.html.length : 0;
-  let snapshotBytes = monitor.current && monitor.current.snapshot ? monitor.current.snapshot.length : 0;
-
-  monitor.versions.forEach((version, index) => {
-    if (version.html) {
-      htmlBytes += version.html.length;
-      // Keep the ten newest snapshots no matter what; beyond the budget, older
-      // markup is dropped but their text stays (the view falls back to text).
-      if (htmlBytes > MAX_STORED_HTML_BYTES && index >= 9) version.html = '';
-    }
-
-    if (version.snapshot) {
-      snapshotBytes += version.snapshot.length;
-      // Page images are large. Keep the newest few unconditionally, then drop
-      // the oldest page archives once the per-monitor budget is used up.
-      if (snapshotBytes > MAX_STORED_SNAPSHOT_BYTES && index >= 2) version.snapshot = '';
-    }
-
-    // Only the newest previous version is used to report what is new or which
-    // price moved, so older ones do not need to carry item/part payloads.
-    if (index >= 1) {
-      if (version.items) version.items = null;
-      if (version.parts) version.parts = null;
-    }
-  });
 }
 
 // Parts are only worth storing when there is more than one and at least one is
@@ -507,21 +506,26 @@ function setPausedAll(value) {
     else if (!m.paused) m.nextCheckAt = now + 500 + index * 400;
   });
 
-  store.save();
+  scheduleSave();
   updateTray();
   broadcast();
 }
 
 // The renderer only needs text to draw the watchlist. Full-page snapshots can
 // be megabytes each, so they are fetched when history opens instead of being
-// serialized over IPC on every state broadcast.
+// serialized over IPC on every state broadcast. Older versions only need a
+// short preview; the newest previous copy keeps its full text for row diffs.
 function lightMonitor(monitor) {
   return Object.assign({}, monitor, {
     current: monitor.current
       ? Object.assign({}, monitor.current, { html: '', snapshot: '' })
       : null,
-    versions: (monitor.versions || []).map((version) =>
-      Object.assign({}, version, { html: '', snapshot: '' })
+    versions: (monitor.versions || []).map((version, index) =>
+      Object.assign({}, version, {
+        html: '',
+        snapshot: '',
+        text: index === 0 ? version.text : String(version.text || '').slice(0, LIGHT_TEXT_PREVIEW),
+      })
     ),
   });
 }
@@ -531,6 +535,7 @@ function publicState() {
     monitors: store.all().map(lightMonitor),
     checking: Array.from(inFlight),
     pausedAll: isPausedAll(),
+    historyDays: historyDays(),
     now: Date.now(),
   };
 }
@@ -590,7 +595,7 @@ function tick() {
   for (const m of store.all()) {
     if (m.paused) continue;
     if (inFlight.has(m.id)) continue;
-    if (!m.nextCheckAt || m.nextCheckAt <= now) checkMonitor(m.id);
+    if (!m.nextCheckAt || m.nextCheckAt <= now) startCheck(m.id);
   }
 }
 
@@ -615,9 +620,9 @@ function nameMonitorFromTitle(monitor) {
       current.name = clean;
       current.pageTitle = clean.slice(0, 160);
       current.autoName = false;
-      store.save();
+      scheduleSave();
       updateTray();
-      broadcast();
+      scheduleBroadcast();
     })
     .catch(() => {
       /* the hostname placeholder is a safe fallback */
@@ -630,139 +635,211 @@ async function checkMonitor(id) {
   if (isPausedAll()) return;
 
   inFlight.add(id);
-  broadcast();
+  scheduleBroadcast();
+  let recorded = false;
 
-  const result = await checkUrl(m.url, monitorSpec(m));
-  inFlight.delete(id);
+  try {
+    const monitor = store.get(id);
+    if (!monitor) return;
 
-  const monitor = store.get(id);
-  if (!monitor) {
-    broadcast();
-    return;
-  }
+    // A matching hash lets the reader skip rebuilding the full-page archive,
+    // which is the expensive part of a check.
+    const spec = Object.assign(monitorSpec(monitor), {
+      knownHash:
+        monitor.current && monitor.current.snapshot && monitor.current.hash ? monitor.current.hash : '',
+      knownHashOptions: {
+        ignoreNumbers: !!monitor.ignoreNumbers,
+        ignoreWords: Array.isArray(monitor.ignoreWords) ? monitor.ignoreWords : [],
+      },
+    });
+    const result = await checkUrl(monitor.url, spec);
 
-  const now = Date.now();
-  monitor.lastCheckAt = now;
-  monitor.checkCount = (monitor.checkCount || 0) + 1;
-  monitor.nextCheckAt = monitor.paused ? null : now + monitor.intervalSec * 1000;
+    const current = store.get(id);
+    if (!current) return;
 
-  if (result.ok) {
-    const text = normalizeText(result.text, monitor).slice(0, MAX_TEXT);
-    const html = capHtml(rewriteAndCache(String(result.html || ''), monitor.url), MAX_HTML);
-    const snapshotRaw = String(result.snapshotHtml || '');
-    const snapshotRewritten = snapshotRaw ? rewriteAndCache(snapshotRaw, monitor.url) : '';
-    const snapshot = snapshotRewritten ? capHtml(snapshotRewritten, MAX_SNAPSHOT) : '';
-    // Compare the capped result with the rewritten markup that was actually
-    // capped, not the raw archive, so URL rewrites cannot hide truncation.
-    const snapshotTruncated = !!snapshotRewritten && snapshot.length < snapshotRewritten.length;
-    const snapshotError = String(result.snapshotError || '');
-    const snapshotCssSkipped = !!result.snapshotCssSkipped;
-    // Remember how each copy was captured, so turning the setting off later
-    // does not mislabel an older full-page archive as a watched part.
-    const snapshotMode = monitor.fullPageSnapshot === false ? 'part' : 'full';
-    const items = Array.isArray(result.items) ? result.items.slice(0, 200) : null;
-    const parts = normalizeParts(result.parts, monitor);
-    const hash = hashText(text);
-    monitor.lastError = null;
-    if (result.title) monitor.pageTitle = result.title;
-    // A monitor saved without a name is named from the page itself. Drop the
-    // hostname placeholder as soon as the first real title arrives.
-    if (monitor.autoName && monitor.pageTitle) {
-      monitor.name = String(monitor.pageTitle).trim().slice(0, 120) || monitor.name;
-      monitor.autoName = false;
-    }
+    const now = Date.now();
+    current.lastCheckAt = now;
+    current.checkCount = (current.checkCount || 0) + 1;
+    current.nextCheckAt = current.paused ? null : now + current.intervalSec * 1000;
+    recorded = true;
 
-    if (!monitor.current) {
-      monitor.current = {
-        hash,
-        text,
-        html,
-        snapshot,
-        snapshotError,
-        snapshotTruncated,
-        snapshotCssSkipped,
-        snapshotMode,
-        items,
-        parts,
-        at: now,
-      };
-      monitor.status = 'ok';
-    } else if (monitor.current.hash !== hash) {
-      const previous = {
-        at: monitor.current.at,
-        hash: monitor.current.hash,
-        text: monitor.current.text,
-        html: monitor.current.html || '',
-        snapshot: monitor.current.snapshot || '',
-        snapshotError: monitor.current.snapshotError || '',
-        snapshotTruncated: !!monitor.current.snapshotTruncated,
-        snapshotCssSkipped: !!monitor.current.snapshotCssSkipped,
-        snapshotMode: monitor.current.snapshotMode || '',
-        items: monitor.current.items || null,
-        parts: monitor.current.parts || null,
-      };
-      monitor.versions.unshift(previous);
-      monitor.versions = monitor.versions.slice(0, HISTORY_LIMIT);
-      monitor.current = {
-        hash,
-        text,
-        html,
-        snapshot,
-        snapshotError,
-        snapshotTruncated,
-        snapshotCssSkipped,
-        snapshotMode,
-        items,
-        parts,
-        at: now,
-      };
-      monitor.status = 'changed';
-      monitor.changes = (monitor.changes || 0) + 1;
-      monitor.lastChangedAt = now;
-      pruneVersions(monitor);
+    if (result.ok) {
+      const text = normalizeText(result.text, current).slice(0, MAX_TEXT);
+      const html = capHtml(rewriteAndCache(String(result.html || ''), current.url), MAX_HTML);
+      const snapshotRaw = String(result.snapshotHtml || '');
+      const snapshotRewritten = snapshotRaw ? rewriteAndCache(snapshotRaw, current.url) : '';
+      const snapshot = snapshotRewritten ? capHtml(snapshotRewritten, MAX_SNAPSHOT) : '';
+      // Compare the capped result with the rewritten markup that was actually
+      // capped, not the raw archive, so URL rewrites cannot hide truncation.
+      const snapshotTruncated = !!snapshotRewritten && snapshot.length < snapshotRewritten.length;
+      const snapshotError = String(result.snapshotError || '');
+      const snapshotCssSkipped = !!result.snapshotCssSkipped;
+      const snapshotSkipped = !!result.snapshotSkipped;
+      // Remember how each copy was captured, so turning the setting off later
+      // does not mislabel an older full-page archive as a watched part.
+      const snapshotMode = current.fullPageSnapshot === false ? 'part' : 'full';
+      // A skipped archive returns no markup; keep the existing copy and its
+      // capture metadata instead of replacing them with empty values.
+      const existing = current.current;
+      const keptSnapshot =
+        snapshotSkipped && existing
+          ? {
+              snapshot: existing.snapshot || '',
+              snapshotError: existing.snapshotError || '',
+              snapshotTruncated: !!existing.snapshotTruncated,
+              snapshotCssSkipped: !!existing.snapshotCssSkipped,
+              snapshotMode: existing.snapshotMode || '',
+            }
+          : {
+              snapshot,
+              snapshotError,
+              snapshotTruncated,
+              snapshotCssSkipped,
+              snapshotMode,
+            };
+      const items = Array.isArray(result.items) ? result.items.slice(0, 200) : null;
+      const parts = normalizeParts(result.parts, current);
+      const hash = hashText(text);
+      current.lastError = null;
+      if (result.title) current.pageTitle = result.title;
+      // A monitor saved without a name is named from the page itself. Drop the
+      // hostname placeholder as soon as the first real title arrives.
+      if (current.autoName && current.pageTitle) {
+        current.name = String(current.pageTitle).trim().slice(0, 120) || current.name;
+        current.autoName = false;
+      }
 
-      const added =
-        addedItemsText(previous.items, items) ||
-        changedItemsText(previous.items, items) ||
-        addedPartsText(previous.parts, parts) ||
-        addedText(previous.text, text);
-      if (passesConditions(monitor, added)) {
-        monitor.lastNotifiedAt = now;
-        if (monitor.sound !== false) {
-          try {
-            shell.beep();
-          } catch (_) {
-            /* no audio device */
+      if (!current.current) {
+        current.current = {
+          hash,
+          text,
+          html,
+          snapshot: keptSnapshot.snapshot,
+          snapshotError: keptSnapshot.snapshotError,
+          snapshotTruncated: keptSnapshot.snapshotTruncated,
+          snapshotCssSkipped: keptSnapshot.snapshotCssSkipped,
+          snapshotMode: keptSnapshot.snapshotMode,
+          items,
+          parts,
+          at: now,
+        };
+        current.status = 'ok';
+      } else if (current.current.hash !== hash) {
+        const previous = {
+          at: current.current.at,
+          hash: current.current.hash,
+          text: current.current.text,
+          html: current.current.html || '',
+          snapshot: current.current.snapshot || '',
+          snapshotError: current.current.snapshotError || '',
+          snapshotTruncated: !!current.current.snapshotTruncated,
+          snapshotCssSkipped: !!current.current.snapshotCssSkipped,
+          snapshotMode: current.current.snapshotMode || '',
+          items: current.current.items || null,
+          parts: current.current.parts || null,
+        };
+        current.versions.unshift(previous);
+        current.versions = current.versions.slice(0, HISTORY_LIMIT);
+        current.current = {
+          hash,
+          text,
+          html,
+          snapshot: keptSnapshot.snapshot,
+          snapshotError: keptSnapshot.snapshotError,
+          snapshotTruncated: keptSnapshot.snapshotTruncated,
+          snapshotCssSkipped: keptSnapshot.snapshotCssSkipped,
+          snapshotMode: keptSnapshot.snapshotMode,
+          items,
+          parts,
+          at: now,
+        };
+        current.status = 'changed';
+        current.changes = (current.changes || 0) + 1;
+        current.lastChangedAt = now;
+        pruneVersions(current, historyDays());
+
+        const added =
+          addedItemsText(previous.items, items) ||
+          changedItemsText(previous.items, items) ||
+          addedPartsText(previous.parts, parts) ||
+          addedText(previous.text, text);
+        if (passesConditions(current, added)) {
+          current.lastNotifiedAt = now;
+          if (current.sound !== false) {
+            try {
+              shell.beep();
+            } catch (_) {
+              /* no audio device */
+            }
           }
+          notifyChange(current, added);
         }
-        notifyChange(monitor, added);
+      } else {
+        current.status = 'ok';
+        // Keep the page copy current so the rendered view works for monitors that
+        // were created before snapshots existed (and for pages that drift).
+        current.current.html = html || current.current.html || '';
+        if (!snapshotSkipped) {
+          if (snapshot) current.current.snapshot = snapshot;
+          current.current.snapshotError = snapshotError;
+          current.current.snapshotTruncated = snapshotTruncated;
+          current.current.snapshotCssSkipped = snapshotCssSkipped;
+          current.current.snapshotMode = snapshotMode;
+        }
+        if (items) current.current.items = items;
+        if (parts) current.current.parts = parts;
       }
     } else {
-      monitor.status = 'ok';
-      // Keep the page copy current so the rendered view works for monitors that
-      // were created before snapshots existed (and for pages that drift).
-      monitor.current.html = html || monitor.current.html || '';
-      if (snapshot) monitor.current.snapshot = snapshot;
-      monitor.current.snapshotError = snapshotError;
-      monitor.current.snapshotTruncated = snapshotTruncated;
-      monitor.current.snapshotCssSkipped = snapshotCssSkipped;
-      monitor.current.snapshotMode = snapshotMode;
-      if (items) monitor.current.items = items;
-      if (parts) monitor.current.parts = parts;
+      current.status = 'error';
+      current.lastError = result.error;
+      // If the first check fails, still try once for the page title rather than
+      // leaving a hostname placeholder forever.
+      if (current.autoName && !current.pageTitle && !current.autoNameTitleTried) {
+        nameMonitorFromTitle(current);
+      }
     }
-  } else {
-    monitor.status = 'error';
-    monitor.lastError = result.error;
-    // If the first check fails, still try once for the page title rather than
-    // leaving a hostname placeholder forever.
-    if (monitor.autoName && !monitor.pageTitle && !monitor.autoNameTitleTried) {
-      nameMonitorFromTitle(monitor);
-    }
-  }
 
-  scheduleSave();
-  updateTray();
-  broadcast();
+    scheduleSave();
+    updateTray();
+    scheduleBroadcast();
+  } catch (err) {
+    const monitor = store.get(id);
+    const message = err && err.message ? String(err.message) : String(err || 'Unknown error');
+    console.error('Could not check monitor ' + id + ':', err);
+    if (monitor) {
+      const now = Date.now();
+      if (!recorded) {
+        monitor.lastCheckAt = now;
+        monitor.checkCount = (monitor.checkCount || 0) + 1;
+      }
+      monitor.status = 'error';
+      monitor.lastError = message.slice(0, 300);
+      monitor.nextCheckAt = monitor.paused ? null : now + monitor.intervalSec * 1000;
+      scheduleSave();
+      updateTray();
+    }
+    scheduleBroadcast();
+  } finally {
+    inFlight.delete(id);
+    const monitor = store.get(id);
+    if (monitor) {
+      const now = Date.now();
+      if (monitor.paused) monitor.nextCheckAt = null;
+      else if (!monitor.nextCheckAt || monitor.nextCheckAt <= now) {
+        monitor.nextCheckAt = now + monitor.intervalSec * 1000;
+      }
+    }
+    scheduleBroadcast();
+  }
+}
+
+// Checks are fire-and-forget from the scheduler and IPC handlers; keep a
+// rejection from escaping as an unhandled promise.
+function startCheck(id) {
+  checkMonitor(id).catch((err) => {
+    console.error('Could not check monitor ' + id + ':', err);
+    scheduleBroadcast();
+  });
 }
 
 // What was added since the previous version; removals are deliberately ignored.
@@ -1063,14 +1140,13 @@ function registerIpc() {
       nextCheckAt: Date.now(),
     });
 
-    store.save();
     updateTray();
-    broadcast();
+    scheduleBroadcast();
     // When checks run, the first read already supplies the title. Resolve it
     // separately only while the scheduler is paused, so adding a monitor never
     // loads the same page twice.
     if (monitor.autoName && !monitor.pageTitle && isPausedAll()) nameMonitorFromTitle(monitor);
-    checkMonitor(monitor.id);
+    startCheck(monitor.id);
     return { ok: true, id: monitor.id };
   });
 
@@ -1154,9 +1230,9 @@ function registerIpc() {
       m.nextCheckAt = m.paused ? null : Math.min(m.nextCheckAt || Date.now(), Date.now() + m.intervalSec * 1000);
     }
 
-    store.save();
+    scheduleSave();
     updateTray();
-    broadcast();
+    scheduleBroadcast();
     return { ok: true };
   });
 
@@ -1171,8 +1247,8 @@ function registerIpc() {
     const m = store.get(id);
     if (!m) return { ok: false, error: 'That monitor no longer exists.' };
     m.nextCheckAt = Date.now();
-    store.save();
-    checkMonitor(id);
+    scheduleSave();
+    startCheck(id);
     return { ok: true };
   });
 
@@ -1239,6 +1315,17 @@ function registerIpc() {
       current: monitor.current ? Object.assign({}, monitor.current) : null,
       versions: (monitor.versions || []).map((version) => Object.assign({}, version)),
     };
+  });
+
+  ipcMain.handle('app:set-history-days', (_event, days) => {
+    if (![7, 14, 30].includes(Number(days))) {
+      return { ok: false, error: 'History retention must be 7, 14, or 30 days.' };
+    }
+    store.setSetting('historyDays', Number(days));
+    pruneAllMonitors(Number(days));
+    scheduleSave();
+    scheduleBroadcast();
+    return { ok: true, historyDays: store.getSetting('historyDays', HISTORY_DAYS_DEFAULT) };
   });
 
   ipcMain.handle('app:pause-all', (_event, value) => {

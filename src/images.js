@@ -79,6 +79,29 @@ function countFiles() {
   return fileCount;
 }
 
+// A crash or a full disk must not leave a half-written image that is later
+// served as if it were complete. Write a unique temporary file in the cache
+// directory and rename it into place, which is atomic on the same volume.
+async function writeFileAtomic(file, data) {
+  const dir = path.dirname(file);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const temp = path.join(
+    dir,
+    '.dw-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(6).toString('hex') + '.tmp'
+  );
+  try {
+    await fs.promises.writeFile(temp, data);
+    await fs.promises.rename(temp, file);
+  } catch (err) {
+    try {
+      await fs.promises.unlink(temp);
+    } catch (_) {
+      /* the temp file was never created or the rename already consumed it */
+    }
+    throw err;
+  }
+}
+
 function sniffMime(buffer) {
   if (!buffer || buffer.length < 12) return null;
   if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
@@ -169,7 +192,7 @@ function rememberUrl(name, url, referer) {
   const payload = JSON.stringify({ url: url, referer: referer || '' });
   return fs.promises
     .access(file)
-    .catch(() => fs.promises.mkdir(cacheDir(), { recursive: true }).then(() => fs.promises.writeFile(file, payload, 'utf8')))
+    .catch(() => writeFileAtomic(file, payload))
     .catch(() => {});
 }
 
@@ -179,10 +202,16 @@ async function downloadImage(url, referer) {
   const file = path.join(dir, name);
 
   try {
-    await fs.promises.access(file);
-    return name;
+    const stat = await fs.promises.stat(file);
+    if (stat.isFile() && stat.size > 0) {
+      await fs.promises.access(file, fs.constants.R_OK);
+      return name;
+    }
+    // A zero-byte file is an interrupted write, not a cache hit. Remove it so
+    // this fetch can replace it instead of the empty file living forever.
+    if (stat.isFile()) await fs.promises.unlink(file).catch(() => {});
   } catch (_) {
-    /* not cached yet */
+    /* missing or unreadable: fetch it again */
   }
 
   if (downloading.has(name)) return downloading.get(name);
@@ -198,8 +227,7 @@ async function downloadImage(url, referer) {
       const buffer = Buffer.from(await response.arrayBuffer());
       if (!buffer.length || buffer.length > MAX_BYTES) return name;
 
-      await fs.promises.mkdir(dir, { recursive: true });
-      await fs.promises.writeFile(file, buffer);
+      await writeFileAtomic(file, buffer);
       fileCount = null; // recount lazily; pruning may have changed the total
     } catch (_) {
       /* offline, blocked or timed out: the sidecar keeps the remote fallback */
@@ -240,8 +268,14 @@ function registerImageProtocol() {
 
     try {
       const data = await fs.promises.readFile(file);
-      const type = sniffMime(data) || mimeFor(name);
-      return new Response(data, { headers: { 'content-type': type, 'cache-control': 'max-age=31536000' } });
+      if (data.length > 0) {
+        const type = sniffMime(data) || mimeFor(name);
+        return new Response(data, { headers: { 'content-type': type, 'cache-control': 'max-age=31536000' } });
+      }
+      // An empty cache file is a failed earlier write, not an image. Remove it
+      // and fall through to the remembered remote URL instead of serving a
+      // broken empty response.
+      await fs.promises.unlink(file).catch(() => {});
     } catch (_) {
       /* not downloaded yet: fall through to the remembered remote URL */
     }
@@ -267,8 +301,7 @@ function registerImageProtocol() {
       const buffer = Buffer.from(await response.arrayBuffer());
       if (!buffer.length || buffer.length > MAX_BYTES) return new Response('Not found', { status: 404 });
 
-      await fs.promises.mkdir(dir, { recursive: true });
-      await fs.promises.writeFile(file, buffer).catch(() => {});
+      await writeFileAtomic(file, buffer).catch(() => {});
       fileCount = null;
       const type = sniffMime(buffer) || mimeFor(name);
       return new Response(buffer, { headers: { 'content-type': type, 'cache-control': 'max-age=31536000' } });
@@ -276,6 +309,20 @@ function registerImageProtocol() {
       return new Response('Not found', { status: 404 });
     }
   });
+}
+
+const DATA_SRC_ATTRIBUTE = /(^|\s)data-src\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const SRC_ATTRIBUTE = /(^|\s)src\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+
+function findAttribute(pattern, tag) {
+  const match = pattern.exec(tag);
+  if (!match) return null;
+  const doubleQuoted = match[2] !== undefined;
+  return {
+    value: doubleQuoted ? match[2] : match[3],
+    quote: doubleQuoted ? '"' : "'",
+    match,
+  };
 }
 
 /**
@@ -290,11 +337,11 @@ function rewriteAndCache(html, pageUrl) {
   return String(html).replace(/<img\b[^>]*>/gi, (tag) => {
     if (seen >= MAX_PER_SNAPSHOT) return tag;
 
-    // An attribute boundary before src=, so data-src="..." is not mistaken for
-    // the real src (the placeholder then kept showing instead of the cache).
-    const lazy = /(^|\s)data-src="([^"]+)"/i.exec(tag);
-    const plain = /(^|\s)src="([^"]+)"/i.exec(tag);
-    const remote = [lazy && lazy[2], plain && plain[2]].find((value) => value && /^https?:/i.test(value));
+    // An attribute boundary before src= keeps data-src and data-srcset from
+    // being mistaken for the real src. Both quote styles are accepted.
+    const lazy = findAttribute(DATA_SRC_ATTRIBUTE, tag);
+    const plain = findAttribute(SRC_ATTRIBUTE, tag);
+    const remote = [lazy && lazy.value, plain && plain.value].find((value) => value && /^https?:/i.test(value));
     if (!remote) return tag;
 
     seen++;
@@ -304,7 +351,19 @@ function rewriteAndCache(html, pageUrl) {
 
     const cachedUrl = SCHEME + '://img/' + name;
     if (plain) {
-      return tag.replace(/(^|\s)src="[^"]*"/i, (match, lead) => lead + 'src="' + cachedUrl + '"');
+      // Replace just the src attribute, keeping the original quote style and
+      // leaving data-src (the real lazy URL) untouched.
+      const at = plain.match.index;
+      const after = at + plain.match[0].length;
+      return (
+        tag.slice(0, at) +
+        plain.match[1] +
+        'src=' +
+        plain.quote +
+        cachedUrl +
+        plain.quote +
+        tag.slice(after)
+      );
     }
     return tag.replace(/^<img\b/i, '<img src="' + cachedUrl + '"');
   });

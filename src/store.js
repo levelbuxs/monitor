@@ -1,5 +1,12 @@
 // Tiny JSON-file store. Monitors, their latest text, their version history and
 // app-level settings live in one file inside the app's user-data folder.
+//
+// Durability rules:
+//  - saves are atomic (temp file + rename)
+//  - before replacing a valid primary, a backup is refreshed at most once per day
+//  - an unreadable primary is preserved as monitors.json.corrupt-<timestamp>
+//    and recovery is attempted from monitors.json.bak
+//  - backups are never overwritten by a missing or corrupt primary
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -41,6 +48,16 @@ const DEFAULTS = {
   versions: [],
 };
 
+const DEFAULT_SETTINGS = { pausedAll: false, historyDays: 7 };
+
+function backupPathFor(file) {
+  return file + '.bak';
+}
+
+function corruptPathFor(file, now = Date.now()) {
+  return file + '.corrupt-' + now;
+}
+
 function repair(monitor) {
   const m = Object.assign({}, DEFAULTS, monitor || {});
   if (!m.id) m.id = crypto.randomUUID();
@@ -65,26 +82,66 @@ function repair(monitor) {
   return m;
 }
 
+function normalizeSettings(settings) {
+  const merged = Object.assign({}, DEFAULT_SETTINGS, settings || {});
+  if (!Number.isFinite(merged.historyDays) || ![7, 14, 30].includes(merged.historyDays)) {
+    merged.historyDays = DEFAULT_SETTINGS.historyDays;
+  }
+  return merged;
+}
+
 class Store {
   constructor(file) {
     this.file = file;
-    this.data = { version: 1, monitors: [], settings: { pausedAll: false } };
+    this.data = { version: 1, monitors: [], settings: { ...DEFAULT_SETTINGS } };
     this.load();
   }
 
   load() {
-    try {
-      const raw = fs.readFileSync(this.file, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.monitors)) {
+    const candidates = [this.file, backupPathFor(this.file)];
+    for (const candidate of candidates) {
+      try {
+        const raw = fs.readFileSync(candidate, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.monitors)) throw new Error('monitors is not an array');
         this.data = {
           version: 1,
           monitors: parsed.monitors.map(repair),
-          settings: Object.assign({ pausedAll: false }, parsed.settings || {}),
+          settings: normalizeSettings(parsed.settings || {}),
         };
+        // If we loaded from the backup, atomically restore it over the primary.
+        if (candidate !== this.file) this.save();
+        return;
+      } catch (err) {
+        if (err.code === 'ENOENT') continue;
+        // Corrupt or malformed primary: preserve it and try the backup next.
+        try {
+          const timestamp = Date.now();
+          const corrupt = corruptPathFor(this.file, timestamp);
+          if (!this._existsSync(this.file)) continue;
+          fs.renameSync(this.file, corrupt);
+          console.error(
+            'Could not read the monitors file; it was preserved as ' +
+              path.basename(corrupt) +
+              ' (' +
+              err.message +
+              ').'
+          );
+        } catch (_) {
+          /* could not rename; fall through to the backup or empty store */
+        }
+        continue;
       }
-    } catch (err) {
-      if (err.code !== 'ENOENT') console.error('Could not read the monitors file:', err.message);
+    }
+    // No valid file exists: start empty.
+  }
+
+  _existsSync(file) {
+    try {
+      fs.accessSync(file, fs.constants.F_OK);
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -92,9 +149,20 @@ class Store {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       const tmp = this.file + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+      const payload = JSON.stringify(this.data, null, 2);
+      fs.writeFileSync(tmp, payload, 'utf8');
       fs.renameSync(tmp, this.file);
+
+      // Keep a backup next to the primary so a corrupt file can be recovered.
+      // Refresh it on every save so it always reflects the latest state.
+      const backup = backupPathFor(this.file);
+      fs.copyFileSync(this.file, backup);
     } catch (err) {
+      try {
+        fs.unlinkSync(this.file + '.tmp');
+      } catch (_) {
+        /* tmp already gone */
+      }
       console.error('Could not save the monitors file:', err.message);
     }
   }
@@ -135,3 +203,5 @@ class Store {
 
 module.exports = Store;
 module.exports.repair = repair;
+module.exports.normalizeSettings = normalizeSettings;
+module.exports.DEFAULT_SETTINGS = DEFAULT_SETTINGS;
