@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.2
+
+### Added
+
+- Optional v1.0.2 modules, all off by default so existing behavior is unchanged:
+  - **Domain rate limiting** (`src/domain-limit.js`): per-host concurrency cap and minimum interval between checks, so you never hammer a single site.
+  - **Check log / health** (`src/check-log.js`): ring buffer of every check result (ok/error/duration/bytes) with stats for diagnostics.
+  - **Webhook alerts** (`src/webhook.js`): POST change and error previews to URLs you configure, with HMAC-SHA256 signing.
+- Settings toggles for each module in the watchlist header panel, persisted in `monitors.json`.
+- `module:get-settings`, `module:set-settings`, `module:get-stats`, and `module:webhook-test` IPC handlers.
+
+### Changed
+
+- `tick()` checks domain limits before starting a check and backs off when a host is limited.
+- `checkMonitor` logs every check to the check log (when enabled) and sends webhook notifications on change/error (when enabled).
+- All three modules are pure Node modules with no Electron dependency, fully unit-testable with plain `node`.
+
 ## 1.0.1
 
 ### Added

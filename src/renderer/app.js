@@ -17,7 +17,7 @@ const els = {
   winClose: document.getElementById('winClose'),
 };
 
-let state = { monitors: [], checking: [], historyDays: 7 };
+let state = { monitors: [], checking: [], historyDays: 7, modules: {} };
 let activeOverlay = null;
 let historyRefresh = null;
 
@@ -387,6 +387,62 @@ function buildPageCopy(monitor, current, older) {
 
 /* ---------------------------------------------------------------- watchlist */
 
+// Optional v1.0.2 modules: each can be toggled on/off independently.
+// Settings are loaded from the main process and persisted in monitors.json.
+async function loadModuleSettings() {
+  for (const name of ['domainLimit', 'checkLog', 'webhook']) {
+    try {
+      const result = await bridge.moduleGetSettings(name);
+      if (result && result.ok) {
+        state.modules = state.modules || {};
+        state.modules[name] = {
+          enabled: result.enabled,
+          settings: result.settings,
+        };
+      }
+    } catch (err) {
+      // Module settings are optional; a failure must not block the app.
+      console.error('Could not load settings for module ' + name + ':', err);
+    }
+  }
+  renderNow();
+}
+
+async function toggleModule(name, enabled) {
+  try {
+    const current = (state.modules && state.modules[name]) || {};
+    const result = await bridge.moduleSetSettings(name, Object.assign({}, current.settings, { enabled }));
+    if (result && result.ok) {
+      state.modules = state.modules || {};
+      state.modules[name] = { enabled: result.enabled, settings: result.settings };
+      renderNow();
+    }
+  } catch (err) {
+    console.error('Could not toggle module ' + name + ':', err);
+  }
+}
+
+function renderModuleToggle(name, label, description) {
+  const mod = (state.modules && state.modules[name]) || { enabled: false, settings: {} };
+  const enabled = !!mod.enabled;
+
+  const wrap = el('div', 'module-toggle');
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.checked = enabled;
+  checkbox.addEventListener('change', () => toggleModule(name, checkbox.checked));
+
+  const info = el('div', 'module-info');
+  info.append(el('strong', null, label), el('span', 'module-desc', description));
+
+  const status = el('span', 'module-status', enabled ? 'on' : 'off');
+  status.className = 'module-status ' + (enabled ? 'is-on' : 'is-off');
+
+  wrap.append(checkbox, info, status);
+  return wrap;
+}
+
+/* ---------------------------------------------------------------- watchlist */
 // Rows are reused across state broadcasts. Only a row whose visible data
 // changed is rebuilt, which keeps focus, hover and the page's paint work small
 // when a check updates one monitor out of many.
@@ -494,6 +550,20 @@ function render() {
         ' · ' + running + ' on' + ' · ' + totalChanges + (totalChanges === 1 ? ' change' : ' changes') + ' recorded';
 
   if (els.summary.textContent !== summary) els.summary.textContent = summary;
+
+  // Optional module settings panel: toggles for domain rate limiting, check
+  // log, and webhook alerts. Each module defaults to disabled.
+  const modules = state.modules || {};
+  const panel = els.list.parentNode.querySelector('.module-settings-panel');
+  if (panel) {
+    panel.innerHTML = '';
+    panel.append(
+      el('h3', null, 'Optional modules'),
+      renderModuleToggle('domainLimit', 'Domain rate limiting', 'Space out checks to the same host so you do not hammer a single site.'),
+      renderModuleToggle('checkLog', 'Check log / health', 'Keep a ring buffer of check results (ok/error/duration) for diagnostics.'),
+      renderModuleToggle('webhook', 'Webhook alerts', 'POST change and error previews to URLs you configure.')
+    );
+  }
 }
 
 function paintState() {
@@ -1395,6 +1465,7 @@ bridge.onOpenMonitor((id) => openHistory(id));
 bridge.getState().then((next) => {
   state = next;
   renderNow();
+  loadModuleSettings();
 });
 
 setInterval(updateTimes, 1000);

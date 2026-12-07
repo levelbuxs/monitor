@@ -28,6 +28,13 @@ contextBridge.exposeInMainWorld('api', {
 
   setHistoryDays: (days) => ipcRenderer.invoke('app:set-history-days', days),
 
+  // Optional v1.0.2 modules: toggleable settings for domain rate limiting,
+  // check log health, and webhook alerts. All default disabled.
+  moduleGetSettings: (moduleName) => ipcRenderer.invoke('module:get-settings', moduleName),
+  moduleSetSettings: (moduleName, settings) => ipcRenderer.invoke('module:set-settings', moduleName, settings),
+  moduleGetStats: (moduleName) => ipcRenderer.invoke('module:get-stats', moduleName),
+  webhookTest: (url) => ipcRenderer.invoke('module:webhook-test', url),
+
   onState: (callback) => {
     const handler = (_event, next) => callback(next);
     ipcRenderer.on('state:update', handler);

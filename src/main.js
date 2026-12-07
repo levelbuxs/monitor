@@ -17,6 +17,9 @@ const { PICKER_STUDIO_SCRIPT } = require('./picker-studio-script');
 const { registerImageProtocol, rewriteAndCache, clearImageCache } = require('./images');
 const DiffText = require('./renderer/diff');
 const { addedText, addedItemsText, changedItemsText, addedPartsText } = require('./changes');
+const domainLimit = require('./domain-limit');
+const checkLog = require('./check-log');
+const webhook = require('./webhook');
 
 const MIN_INTERVAL = 10;
 const MAX_INTERVAL = 30 * 24 * 60 * 60;
@@ -72,6 +75,11 @@ function start() {
   // Retention is applied before the first save so the backup keeps the
   // pre-prune file.
   pruneAllMonitors();
+  // Optional v1.0.2 modules: all default disabled, so existing behavior is
+  // unchanged until a user opts in via settings.
+  domainLimit.init(store.getSetting('domainRateLimit', {}));
+  checkLog.init({ checkLog: store.getSetting('checkLog', { enabled: false, maxEntries: 200 }) });
+  webhook.init({ webhooks: store.getSetting('webhooks', { enabled: false, endpoints: [] }) });
   registerImageProtocol();
   registerIpc();
   createWindow();
@@ -595,7 +603,16 @@ function tick() {
   for (const m of store.all()) {
     if (m.paused) continue;
     if (inFlight.has(m.id)) continue;
-    if (!m.nextCheckAt || m.nextCheckAt <= now) startCheck(m.id);
+    if (!m.nextCheckAt || m.nextCheckAt <= now) {
+      const verdict = domainLimit.canCheck(m.url);
+      if (!verdict.allowed) {
+        // Back off instead of retrying every tick while the domain is limited.
+        m.nextCheckAt = now + (verdict.waitMs || domainLimit.getSettings().minIntervalMs || 30000);
+        continue;
+      }
+      domainLimit.recordStart(m.url);
+      startCheck(m.id);
+    }
   }
 }
 
@@ -637,6 +654,10 @@ async function checkMonitor(id) {
   inFlight.add(id);
   scheduleBroadcast();
   let recorded = false;
+
+  // Optional check log: record when this check started so duration can be
+  // computed when it finishes.
+  const checkStartedAt = checkLog.isEnabled() ? Date.now() : null;
 
   try {
     const monitor = store.get(id);
@@ -773,6 +794,16 @@ async function checkMonitor(id) {
             }
           }
           notifyChange(current, added);
+          if (webhook.isEnabled()) {
+            webhook.send('change', {
+              monitorId: current.id,
+              monitorName: current.name,
+              url: current.url,
+              added: added,
+              at: now,
+              checkCount: current.checkCount,
+            }).catch(() => {});
+          }
         }
       } else {
         current.status = 'ok';
@@ -797,6 +828,45 @@ async function checkMonitor(id) {
       if (current.autoName && !current.pageTitle && !current.autoNameTitleTried) {
         nameMonitorFromTitle(current);
       }
+
+      if (checkLog.isEnabled()) {
+        checkLog.log({
+          id: current.id,
+          monitorId: current.id,
+          monitorName: current.name,
+          url: current.url,
+          status: 'error',
+          startedAt: checkStartedAt || now,
+          finishedAt: now,
+          durationMs: now - (checkStartedAt || now),
+          bytes: 0,
+          error: String(result.error || ''),
+        });
+      }
+      if (webhook.isEnabled()) {
+        webhook.send('error', {
+          monitorId: current.id,
+          monitorName: current.name,
+          url: current.url,
+          added: String(result.error || ''),
+          at: now,
+          checkCount: current.checkCount,
+        }).catch(() => {});
+      }
+    }
+
+    if (checkLog.isEnabled() && result.ok) {
+      checkLog.log({
+        id: current.id,
+        monitorId: current.id,
+        monitorName: current.name,
+        url: current.url,
+        status: 'ok',
+        startedAt: checkStartedAt || now,
+        finishedAt: now,
+        durationMs: now - (checkStartedAt || now),
+        bytes: result.text ? result.text.length : 0,
+      });
     }
 
     scheduleSave();
@@ -815,6 +885,30 @@ async function checkMonitor(id) {
       monitor.status = 'error';
       monitor.lastError = message.slice(0, 300);
       monitor.nextCheckAt = monitor.paused ? null : now + monitor.intervalSec * 1000;
+      if (checkLog.isEnabled()) {
+        checkLog.log({
+          id: monitor.id,
+          monitorId: monitor.id,
+          monitorName: monitor.name,
+          url: monitor.url,
+          status: 'error',
+          startedAt: checkStartedAt || now,
+          finishedAt: now,
+          durationMs: now - (checkStartedAt || now),
+          bytes: 0,
+          error: message.slice(0, 300),
+        });
+      }
+      if (webhook.isEnabled()) {
+        webhook.send('error', {
+          monitorId: monitor.id,
+          monitorName: monitor.name,
+          url: monitor.url,
+          added: message.slice(0, 300),
+          at: now,
+          checkCount: monitor.checkCount,
+        }).catch(() => {});
+      }
       scheduleSave();
       updateTray();
     }
@@ -824,6 +918,7 @@ async function checkMonitor(id) {
     const monitor = store.get(id);
     if (monitor) {
       const now = Date.now();
+      domainLimit.recordEnd(monitor.url);
       if (monitor.paused) monitor.nextCheckAt = null;
       else if (!monitor.nextCheckAt || monitor.nextCheckAt <= now) {
         monitor.nextCheckAt = now + monitor.intervalSec * 1000;
@@ -1326,6 +1421,59 @@ function registerIpc() {
     scheduleSave();
     scheduleBroadcast();
     return { ok: true, historyDays: store.getSetting('historyDays', HISTORY_DAYS_DEFAULT) };
+  });
+
+  // Optional v1.0.2 modules: each can be toggled on/off independently.
+  // All default disabled so existing behavior is unchanged.
+
+  ipcMain.handle('module:get-settings', (_event, moduleName) => {
+    switch (moduleName) {
+      case 'domainLimit':
+        return { ok: true, settings: domainLimit.getSettings(), enabled: domainLimit.isEnabled() };
+      case 'checkLog':
+        return { ok: true, settings: checkLog.getSettings(), enabled: checkLog.isEnabled() };
+      case 'webhook':
+        return { ok: true, settings: webhook.getSettings(), enabled: webhook.isEnabled() };
+      default:
+        return { ok: false, error: 'Unknown module: ' + moduleName };
+    }
+  });
+
+  ipcMain.handle('module:set-settings', (_event, moduleName, settings) => {
+    switch (moduleName) {
+      case 'domainLimit':
+        domainLimit.setSettings(settings);
+        store.setSetting('domainRateLimit', domainLimit.getSettings());
+        scheduleSave();
+        return { ok: true, settings: domainLimit.getSettings(), enabled: domainLimit.isEnabled() };
+      case 'checkLog':
+        checkLog.setSettings(settings);
+        store.setSetting('checkLog', checkLog.getSettings());
+        scheduleSave();
+        return { ok: true, settings: checkLog.getSettings(), enabled: checkLog.isEnabled() };
+      case 'webhook':
+        webhook.setSettings(settings);
+        store.setSetting('webhooks', webhook.getSettings());
+        scheduleSave();
+        return { ok: true, settings: webhook.getSettings(), enabled: webhook.isEnabled() };
+      default:
+        return { ok: false, error: 'Unknown module: ' + moduleName };
+    }
+  });
+
+  ipcMain.handle('module:get-stats', (_event, moduleName) => {
+    switch (moduleName) {
+      case 'domainLimit':
+        return { ok: true, stats: Object.fromEntries(domainLimit.getStats()) };
+      case 'checkLog':
+        return { ok: true, stats: checkLog.getStats(), logs: checkLog.getLogs() };
+      default:
+        return { ok: false, error: 'No stats for module: ' + moduleName };
+    }
+  });
+
+  ipcMain.handle('module:webhook-test', (_event, url) => {
+    return webhook.test(url);
   });
 
   ipcMain.handle('app:pause-all', (_event, value) => {

@@ -9,7 +9,7 @@ Driftwatch keeps two kinds of version checkpoints:
 
 ## Current version
 
-**v1.0.1** — performance, storage safety, 7/14/30-day retention, and a portable Windows build.
+**v1.0.2** — optional domain rate limiting, check log health, and webhook alerts, all toggleable from the UI.
 
 ## Reverting
 

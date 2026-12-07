@@ -1,7 +1,7 @@
 {
   "name": "driftwatch",
   "productName": "Driftwatch",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Desktop web page change monitor with selector tracking, schedules, version history and notifications",
   "main": "src/main.js",
   "private": true,

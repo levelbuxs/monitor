@@ -257,6 +257,27 @@ contextBridge.exposeInMainWorld('api', {
     listeners.forEach((listener) => listener(state));
     return { ok: true, historyDays: days };
   },
+  moduleGetSettings: async (moduleName) => {
+    calls.push({ type: 'module-get-settings', moduleName });
+    state.modules = state.modules || {};
+    const mod = state.modules[moduleName] || { enabled: false, settings: {} };
+    return { ok: true, enabled: mod.enabled, settings: mod.settings };
+  },
+  moduleSetSettings: async (moduleName, settings) => {
+    calls.push({ type: 'module-set-settings', moduleName, settings });
+    state.modules = state.modules || {};
+    state.modules[moduleName] = { enabled: !!settings.enabled, settings: settings || {} };
+    listeners.forEach((listener) => listener(state));
+    return { ok: true, enabled: !!settings.enabled, settings: settings || {} };
+  },
+  moduleGetStats: async (moduleName) => {
+    calls.push({ type: 'module-get-stats', moduleName });
+    return { ok: true, stats: {} };
+  },
+  webhookTest: async (url) => {
+    calls.push({ type: 'webhook-test', url });
+    return { ok: true };
+  },
   setSnapshotError: async (message) => {
     if (monitors[2] && monitors[2].current) monitors[2].current.snapshotError = String(message || '');
     listeners.forEach((listener) => listener(state));
