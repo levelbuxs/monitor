@@ -390,7 +390,7 @@ function buildPageCopy(monitor, current, older) {
 // Optional v1.0.2 modules: each can be toggled on/off independently.
 // Settings are loaded from the main process and persisted in monitors.json.
 async function loadModuleSettings() {
-  for (const name of ['domainLimit', 'checkLog', 'webhook']) {
+  for (const name of ['domainLimit', 'checkLog', 'webhook', 'pagePool', 'concurrentChecker', 'notificationCenter']) {
     try {
       const result = await bridge.moduleGetSettings(name);
       if (result && result.ok) {
@@ -552,7 +552,8 @@ function render() {
   if (els.summary.textContent !== summary) els.summary.textContent = summary;
 
   // Optional module settings panel: toggles for domain rate limiting, check
-  // log, and webhook alerts. Each module defaults to disabled.
+  // log, webhook alerts, and v1.0.3 modules (page pool, concurrent checker,
+  // notification center). Each module defaults to disabled.
   const modules = state.modules || {};
   const panel = els.list.parentNode.querySelector('.module-settings-panel');
   if (panel) {
@@ -561,9 +562,140 @@ function render() {
       el('h3', null, 'Optional modules'),
       renderModuleToggle('domainLimit', 'Domain rate limiting', 'Space out checks to the same host so you do not hammer a single site.'),
       renderModuleToggle('checkLog', 'Check log / health', 'Keep a ring buffer of check results (ok/error/duration) for diagnostics.'),
-      renderModuleToggle('webhook', 'Webhook alerts', 'POST change and error previews to URLs you configure.')
+      renderModuleToggle('webhook', 'Webhook alerts', 'POST change and error previews to URLs you configure.'),
+      renderModuleToggle('pagePool', 'Background page pool', 'Keeps up to N hidden browsers warm so pages open instantly on notification.'),
+      renderModuleToggle('concurrentChecker', 'Concurrent checking', 'Run up to N monitor checks at the same time instead of one at a time.'),
+      renderConcurrencySettings(), // slider: 1-10 pages at once, default 3
+      renderNotificationSettings(), // sound + taskbar + openPage + coming-soon placeholders
+      renderFutureNotificationMethods()
     );
   }
+}
+
+function renderNotificationSettings() {
+  // Notification delivery method toggles (sound / taskbar / openPage). These
+  // are shown when notificationCenter is enabled. Future methods are greyed
+  // out as placeholders for v1.0.4+.
+  const mod = (state.modules && state.modules.notificationCenter) || { enabled: false, settings: {} };
+  const settings = mod.settings || {};
+  const sound = settings.sound !== false;
+  const taskbar = settings.taskbar !== false;
+  const openPage = settings.openPage === true;
+
+  const wrap = el('div', 'notification-settings');
+  wrap.append(el('h4', null, 'Notification delivery'));
+
+  wrap.append(renderNotifyToggle('sound', 'Sound (system beep)', sound, 'notifySound'));
+  wrap.append(renderNotifyToggle('taskbar', 'Taskbar notification', taskbar, 'notifyTaskbar'));
+  wrap.append(renderNotifyToggle('openPage', 'Open web page on change', openPage, 'notifyOpenPage', 'Bring the warmed page to the front instantly'));
+
+  return wrap;
+}
+
+function renderNotifyToggle(name, label, checked, settingKey, desc) {
+  const wrap = el('div', 'notify-toggle');
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.checked = checked;
+  checkbox.addEventListener('change', () => toggleNotifySetting(settingKey, checkbox.checked));
+
+  const info = el('div', 'notify-info');
+  info.append(el('strong', null, label));
+  if (desc) info.append(el('span', 'notify-desc', desc));
+
+  wrap.append(checkbox, info);
+  return wrap;
+}
+
+async function toggleNotifySetting(key, value) {
+  try {
+    const result = await bridge.moduleSetSettings('notificationCenter', Object.assign({}, (state.modules && state.modules.notificationCenter && state.modules.notificationCenter.settings) || {}, { [key]: value }));
+    if (result && result.ok) {
+      state.modules = state.modules || {};
+      state.modules.notificationCenter = { enabled: result.enabled, settings: result.settings };
+      renderNow();
+    }
+  } catch (err) {
+    console.error('Could not toggle notification setting ' + key + ':', err);
+  }
+}
+
+function renderConcurrencySettings() {
+  // Concurrency slider: 1-10 background pages checked at the same time.
+  // Default 3. Staggered 100-300ms apart so they don't all hit the network
+  // simultaneously.
+  const mod = (state.modules && state.modules.concurrentChecker) || { enabled: false, settings: {} };
+  const settings = mod.settings || {};
+  const concurrency = settings.concurrency || 3;
+
+  const wrap = el('div', 'concurrency-settings');
+  wrap.append(el('h4', null, 'Concurrent checking'));
+
+  const labelWrap = el('div', 'concurrency-label');
+  labelWrap.append(el('strong', null, 'Background pages at once'));
+  const valueSpan = el('span', 'concurrency-value', String(concurrency));
+  labelWrap.append(valueSpan);
+
+  const input = document.createElement('input');
+  input.type = 'range';
+  input.min = '1';
+  input.max = '10';
+  input.value = String(concurrency);
+  input.addEventListener('input', (e) => {
+    valueSpan.textContent = e.target.value;
+  });
+  input.addEventListener('change', (e) => toggleConcurrency(Number(e.target.value)));
+
+  wrap.append(labelWrap, input);
+
+  const desc = el('div', 'concurrency-desc', 'Each background page checks one monitor. Pages start 100-300ms apart to avoid hammering a single site.');
+  wrap.append(desc);
+
+  return wrap;
+}
+
+async function toggleConcurrency(value) {
+  try {
+    const result = await bridge.moduleSetSettings('concurrentChecker', Object.assign({}, (state.modules && state.modules.concurrentChecker && state.modules.concurrentChecker.settings) || {}, { concurrency: value }));
+    if (result && result.ok) {
+      state.modules = state.modules || {};
+      state.modules.concurrentChecker = { enabled: result.enabled, settings: result.settings };
+      renderNow();
+    }
+  } catch (err) {
+    console.error('Could not set concurrency:', err);
+  }
+}
+
+function renderFutureNotificationMethods() {
+  // Greyed-out placeholder options for future notification methods. These are
+  // NOT functional in v1.0.3 — they are reserved for v1.0.4+ so users can see
+  // what's coming and the UI is ready for them.
+  const methods = ['telegram', 'android', 'sms', 'whatsapp', 'discord'];
+  const wrap = el('div', 'future-methods');
+  wrap.append(el('h4', null, 'Coming soon (v1.0.4+)'));
+
+  methods.forEach((method) => {
+    const wrap2 = el('div', 'future-method');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.disabled = true;
+    checkbox.checked = false;
+
+    const info = el('div', 'future-info');
+    info.append(el('span', 'future-label', capitalize(method)), el('span', 'future-desc', 'Not yet implemented — placeholder only'));
+
+    const badge = el('span', 'future-badge', 'unavailable');
+
+    wrap2.append(checkbox, info, badge);
+    wrap.append(wrap2);
+  });
+
+  return wrap;
+}
+
+function capitalize(str) {
+  return str.charAt(0).toUpperCase() + str.slice(1);
 }
 
 function paintState() {

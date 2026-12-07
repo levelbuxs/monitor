@@ -278,6 +278,22 @@ contextBridge.exposeInMainWorld('api', {
     calls.push({ type: 'webhook-test', url });
     return { ok: true };
   },
+  notificationGetAvailableMethods: async () => {
+    calls.push({ type: 'notification-get-available-methods' });
+    return {
+      ok: true,
+      available: ['sound', 'taskbar', 'openPage'],
+      future: ['telegram', 'android', 'sms', 'whatsapp', 'discord'],
+    };
+  },
+  monitorSetNotifyAction: async (id, action) => {
+    calls.push({ type: 'monitor-set-notify-action', id, action });
+    return { ok: true, action };
+  },
+  monitorGetNotifyAction: async (id) => {
+    calls.push({ type: 'monitor-get-notify-action', id });
+    return { ok: true, action: null };
+  },
   setSnapshotError: async (message) => {
     if (monitors[2] && monitors[2].current) monitors[2].current.snapshotError = String(message || '');
     listeners.forEach((listener) => listener(state));

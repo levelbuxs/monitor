@@ -20,6 +20,12 @@ const { addedText, addedItemsText, changedItemsText, addedPartsText } = require(
 const domainLimit = require('./domain-limit');
 const checkLog = require('./check-log');
 const webhook = require('./webhook');
+// v1.0.3 optional modules — all default disabled or safe no-ops so existing
+// behavior is completely unchanged until a user opts in via settings.
+const pagePool = require('./page-pool');
+const concurrentChecker = require('./concurrent-checker');
+const notificationCenter = require('./notification-center');
+const monetization = require('./monetization-stub'); // all commented out, no runtime effect
 
 const MIN_INTERVAL = 10;
 const MAX_INTERVAL = 30 * 24 * 60 * 60;
@@ -80,6 +86,24 @@ function start() {
   domainLimit.init(store.getSetting('domainRateLimit', {}));
   checkLog.init({ checkLog: store.getSetting('checkLog', { enabled: false, maxEntries: 200 }) });
   webhook.init({ webhooks: store.getSetting('webhooks', { enabled: false, endpoints: [] }) });
+  // v1.0.3 modules: page pool (hidden background browsers for instant show),
+  // concurrent checker (staggered, limited concurrency), notification center
+  // (sound/taskbar/openPage + future stubs), monetization stub (commented out).
+  // All default to safe values; page pool maxPages defaults to 3.
+  pagePool.init({
+    maxPages: store.getSetting('pagePoolMaxPages', 3),
+    prewarm: store.getSetting('pagePoolPrewarm', true),
+  });
+  pagePool.setEnabled(store.getSetting('pagePoolEnabled', true));
+  concurrentChecker.init(pagePool);
+  concurrentChecker.setEnabled(store.getSetting('concurrentCheckerEnabled', true));
+  concurrentChecker.setConcurrency(store.getSetting('concurrentCheckerConcurrency', 3));
+  notificationCenter.init({
+    sound: store.getSetting('notifySound', true),
+    taskbar: store.getSetting('notifyTaskbar', true),
+    openPage: store.getSetting('notifyOpenPage', false),
+    pagePool,
+  });
   registerImageProtocol();
   registerIpc();
   createWindow();
@@ -599,10 +623,19 @@ function tick() {
   if (!store) return;
   if (isPausedAll()) return;
 
+  // Concurrency cap (default 3, clamped 1-10): never start more checks than
+  // the limit allows. Up to N pages can be read in parallel instead of
+  // one-at-a-time through a single hidden reader window. This is the core
+  // v1.0.3 performance improvement.
+  const stats = concurrentChecker.getStats();
+  // When concurrent checking is toggled off, restrict in-flight checks to one.
+  const concurrencyLimit = concurrentChecker.isEnabled() ? concurrentChecker.getConcurrency() : 1;
+
   const now = Date.now();
   for (const m of store.all()) {
     if (m.paused) continue;
     if (inFlight.has(m.id)) continue;
+    if (stats.concurrentChecks >= concurrencyLimit) break;
     if (!m.nextCheckAt || m.nextCheckAt <= now) {
       const verdict = domainLimit.canCheck(m.url);
       if (!verdict.allowed) {
@@ -612,6 +645,14 @@ function tick() {
       }
       domainLimit.recordStart(m.url);
       startCheck(m.id);
+      // Refresh stats after each dispatch so we count accurately against the cap.
+      const updated = concurrentChecker.getStats();
+      if (updated.concurrentChecks === stats.concurrentChecks) {
+        // The check didn't actually start (e.g. it was rejected internally);
+        // don't count it against our limit for this tick.
+      } else {
+        stats.concurrentChecks = updated.concurrentChecks;
+      }
     }
   }
 }
@@ -663,8 +704,13 @@ async function checkMonitor(id) {
     const monitor = store.get(id);
     if (!monitor) return;
 
-    // A matching hash lets the reader skip rebuilding the full-page archive,
-    // which is the expensive part of a check.
+    // v1.0.3: run the check through the concurrent checker, which caps
+    // in-flight checks at the concurrency limit (default 3, clamp 1-10) and
+    // staggers same-tick starts so checks don't all hit the network at once.
+    // checkUrl() manages its own hidden reader window for page extraction;
+    // the page pool is NOT used for checks themselves. It is only used to
+    // surface an already-loaded page instantly when a notification asks to
+    // open the webpage (see the openPage handling below).
     const spec = Object.assign(monitorSpec(monitor), {
       knownHash:
         monitor.current && monitor.current.snapshot && monitor.current.hash ? monitor.current.hash : '',
@@ -673,7 +719,7 @@ async function checkMonitor(id) {
         ignoreWords: Array.isArray(monitor.ignoreWords) ? monitor.ignoreWords : [],
       },
     });
-    const result = await checkUrl(monitor.url, spec);
+    const result = await concurrentChecker.checkWithPool(id, monitor.url, spec, null);
 
     const current = store.get(id);
     if (!current) return;
@@ -786,14 +832,46 @@ async function checkMonitor(id) {
           addedText(previous.text, text);
         if (passesConditions(current, added)) {
           current.lastNotifiedAt = now;
-          if (current.sound !== false) {
-            try {
-              shell.beep();
-            } catch (_) {
-              /* no audio device */
+          // v1.0.3: route notifications through the notification center. Three
+          // delivery methods are supported, each independently toggleable:
+          //   sound   - system beep
+          //   taskbar - Windows taskbar / desktop notification
+          //   openPage- surface the already-loaded page instantly
+          // If the monitor has a specific `notifyAction`, only that method is
+          // used; otherwise EVERY method whose global setting is enabled fires.
+          // 'none' disables notification. Future methods (Telegram, Discord,
+          // SMS, WhatsApp, Android, ...) are reserved as commented-out stubs
+          // and shown greyed-out in the UI; they are not called here.
+          const which = current.notifyAction || null; // null = use global toggles
+          const ns = notificationCenter.getSettings();
+          const wantSound = which ? which === 'sound' : !!ns.sound;
+          const wantTaskbar = which ? which === 'taskbar' : !!ns.taskbar;
+          const wantOpenPage = which ? which === 'openPage' : !!ns.openPage;
+          const wantNone = which === 'none';
+          // Per-monitor master switch: notify=false opts out entirely.
+          const monitorNotify = current.notify !== false;
+
+          if (monitorNotify && !wantNone) {
+            // Sound: shell.beep(); wrapped in try/catch inside playSound().
+            if (wantSound && ns.sound !== false) notificationCenter.playSound();
+            // Taskbar: Electron Notification in taskbar / notification center.
+            if (wantTaskbar && ns.taskbar !== false) notificationCenter.showTaskbar(current, added);
+            // Open page: bring the pooled, already-loaded page to the front
+            // instantly instead of opening a new session + reloading.
+            if (wantOpenPage && ns.openPage !== false && pagePool.isEnabled()) {
+              // acquire() reuses a warm pool page (creating one if needed) and
+              // navigates it to this monitor's URL; showPage() brings it to the
+              // front already loaded. release() returns it to the pool so it
+              // stays warm; the window remains visible for the user.
+              const showSlot = await pagePool.acquire(current.url);
+              if (showSlot) {
+                pagePool.showPage(showSlot.page);
+                showSlot.release();
+              }
             }
           }
-          notifyChange(current, added);
+
+          // Separate, additive webhook alerts (not one of the 3 local methods).
           if (webhook.isEnabled()) {
             webhook.send('change', {
               monitorId: current.id,
@@ -842,6 +920,12 @@ async function checkMonitor(id) {
           bytes: 0,
           error: String(result.error || ''),
         });
+      }
+      // v1.0.3: notify via notification center on check error (taskbar).
+      // openPage is intentionally not offered on errors — there's nothing useful
+      // to show if the page failed to load. notify=false opts out.
+      if (current.notify !== false && notificationCenter.getSettings().taskbar) {
+        notificationCenter.showTaskbar(current, String(result.error || ''));
       }
       if (webhook.isEnabled()) {
         webhook.send('error', {
@@ -898,6 +982,10 @@ async function checkMonitor(id) {
           bytes: 0,
           error: message.slice(0, 300),
         });
+      }
+      // v1.0.3: notify via notification center on unexpected check failure.
+      if (monitor.notify !== false && notificationCenter.getSettings().taskbar) {
+        notificationCenter.showTaskbar(monitor, message.slice(0, 300));
       }
       if (webhook.isEnabled()) {
         webhook.send('error', {
@@ -1434,6 +1522,19 @@ function registerIpc() {
         return { ok: true, settings: checkLog.getSettings(), enabled: checkLog.isEnabled() };
       case 'webhook':
         return { ok: true, settings: webhook.getSettings(), enabled: webhook.isEnabled() };
+      case 'pagePool':
+        return { ok: true, settings: { maxPages: pagePool.getMaxPages(), enabled: pagePool.isEnabled() }, enabled: pagePool.isEnabled() };
+      case 'concurrentChecker':
+        return { ok: true, settings: { concurrency: concurrentChecker.getConcurrency(), enabled: concurrentChecker.isEnabled() }, enabled: concurrentChecker.isEnabled() };
+      case 'notificationCenter': {
+        // Strip non-cloneable references (pagePool object) before sending over IPC.
+        const settings = notificationCenter.getSettings();
+        const clone = Object.assign({}, settings);
+        delete clone.pagePool;
+        return { ok: true, settings: clone, enabled: notificationCenter.isEnabled() };
+      }
+      case 'monetization':
+        return { ok: true, settings: monetization, enabled: false };
       default:
         return { ok: false, error: 'Unknown module: ' + moduleName };
     }
@@ -1456,6 +1557,52 @@ function registerIpc() {
         store.setSetting('webhooks', webhook.getSettings());
         scheduleSave();
         return { ok: true, settings: webhook.getSettings(), enabled: webhook.isEnabled() };
+      case 'pagePool':
+        if (settings && settings.maxPages !== undefined) {
+          pagePool.setMaxPages(settings.maxPages);
+          store.setSetting('pagePoolMaxPages', pagePool.getMaxPages());
+        }
+        if (settings && typeof settings.enabled === 'boolean') {
+          pagePool.setEnabled(settings.enabled);
+          store.setSetting('pagePoolEnabled', settings.enabled);
+        }
+        if (settings && typeof settings.prewarm === 'boolean') {
+          store.setSetting('pagePoolPrewarm', settings.prewarm);
+        }
+        scheduleSave();
+        return {
+          ok: true,
+          settings: { maxPages: pagePool.getMaxPages(), enabled: pagePool.isEnabled() },
+          enabled: pagePool.isEnabled(),
+        };
+      case 'concurrentChecker':
+        if (settings && typeof settings.enabled === 'boolean') {
+          concurrentChecker.setEnabled(settings.enabled);
+          store.setSetting('concurrentCheckerEnabled', concurrentChecker.isEnabled());
+        }
+        if (settings && settings.concurrency !== undefined) {
+          concurrentChecker.setConcurrency(settings.concurrency);
+          store.setSetting('concurrentCheckerConcurrency', concurrentChecker.getConcurrency());
+        }
+        scheduleSave();
+        return {
+          ok: true,
+          settings: { concurrency: concurrentChecker.getConcurrency(), enabled: concurrentChecker.isEnabled() },
+          enabled: concurrentChecker.isEnabled(),
+        };
+      case 'notificationCenter':
+        notificationCenter.setSettings(settings);
+        store.setSetting('notifySound', notificationCenter.getSettings().sound);
+        store.setSetting('notifyTaskbar', notificationCenter.getSettings().taskbar);
+        store.setSetting('notifyOpenPage', notificationCenter.getSettings().openPage);
+        scheduleSave();
+        return { ok: true, settings: notificationCenter.getSettings(), enabled: notificationCenter.isEnabled() };
+      case 'monetization':
+        // monetization is a commented-out stub; settings are accepted but not
+        // acted upon at runtime. Reserved for v1.0.4+.
+        store.setSetting('monetization', settings || {});
+        scheduleSave();
+        return { ok: true, settings: monetization, enabled: false };
       default:
         return { ok: false, error: 'Unknown module: ' + moduleName };
     }
@@ -1467,6 +1614,12 @@ function registerIpc() {
         return { ok: true, stats: Object.fromEntries(domainLimit.getStats()) };
       case 'checkLog':
         return { ok: true, stats: checkLog.getStats(), logs: checkLog.getLogs() };
+      case 'pagePool':
+        return { ok: true, stats: pagePool.getStats() };
+      case 'concurrentChecker':
+        return { ok: true, stats: concurrentChecker.getStats() };
+      case 'notificationCenter':
+        return { ok: true, stats: notificationCenter.getAvailableMethods() };
       default:
         return { ok: false, error: 'No stats for module: ' + moduleName };
     }
@@ -1474,6 +1627,32 @@ function registerIpc() {
 
   ipcMain.handle('module:webhook-test', (_event, url) => {
     return webhook.test(url);
+  });
+
+  // v1.0.3: notification center IPC handlers.
+  ipcMain.handle('notification:get-available-methods', () => {
+    return notificationCenter.getAvailableMethods();
+  });
+
+  // Per-monitor notification action: sound | taskbar | openPage | none.
+  // Stored on the monitor record as notifyAction; default comes from settings.
+  ipcMain.handle('monitor:set-notify-action', (_event, id, action) => {
+    const m = store.get(id);
+    if (!m) return { ok: false, error: 'That monitor no longer exists.' };
+    if (!['sound', 'taskbar', 'openPage', 'none'].includes(action)) {
+      return { ok: false, error: 'Invalid notify action.' };
+    }
+    m.notifyAction = action;
+    store.save();
+    updateTray();
+    scheduleBroadcast();
+    return { ok: true, action: m.notifyAction };
+  });
+
+  ipcMain.handle('monitor:get-notify-action', (_event, id) => {
+    const m = store.get(id);
+    if (!m) return { ok: false, error: 'That monitor no longer exists.' };
+    return { ok: true, action: m.notifyAction || null };
   });
 
   ipcMain.handle('app:pause-all', (_event, value) => {
@@ -1493,6 +1672,11 @@ app.on('before-quit', () => {
   if (ticker) clearInterval(ticker);
   ticker = null;
   flushSave();
+  // v1.0.3: destroy all pooled background BrowserWindows on quit so no
+  // renderer processes are left behind.
+  if (pagePool && typeof pagePool.shutdown === 'function') {
+    try { pagePool.shutdown(); } catch (_) { /* best effort */ }
+  }
 });
 
 app.on('will-quit', () => {

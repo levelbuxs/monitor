@@ -698,13 +698,18 @@ function resetReader() {
   reader = null;
 }
 
-function loadAndExtract(url, spec) {
+function loadAndExtract(url, spec, existingWin = null) {
+  // `existingWin` lets a caller supply its own hidden reader (for concurrent
+  // checks that cannot share the single global reader). When it is provided,
+  // this function never resets the shared reader; the caller owns the window
+  // lifetime. When it is null, the reusable global reader is used (unchanged
+  // default behavior).
   const options = normalizeSpec(spec);
 
   return new Promise((resolve) => {
     let win;
     try {
-      win = ensureReader();
+      win = existingWin || ensureReader();
     } catch (err) {
       resolve({ ok: false, error: 'Could not open a browser window: ' + err.message });
       return;
@@ -733,7 +738,7 @@ function loadAndExtract(url, spec) {
         ok: false,
         error: 'The page stopped responding, probably because of a runaway or anti-debug script. Driftwatch closed its reader and will retry with a fresh one.',
       });
-      resetReader();
+      if (!existingWin) resetReader();
     };
 
     // Pages like search grids fill in after load, so keep re-reading until the
@@ -774,7 +779,7 @@ function loadAndExtract(url, spec) {
         } catch (err) {
           lastError = 'Could not read the page: ' + (err && err.message ? err.message : err);
           if (/took too long/i.test(String(err && err.message ? err.message : err))) {
-            resetReader();
+            if (!existingWin) resetReader();
             settle({
               ok: false,
               error: 'The page stopped answering while it was being read, probably because of a runaway or anti-debug script. Driftwatch closed its reader and will use a fresh one on the next check.',
@@ -813,7 +818,7 @@ function loadAndExtract(url, spec) {
           }
         } catch (err) {
           snapshotError = 'Could not copy the page: ' + (err && err.message ? err.message : err);
-          if (/took too long/i.test(String(err && err.message ? err.message : err))) resetReader();
+          if (!existingWin && /took too long/i.test(String(err && err.message ? err.message : err))) resetReader();
         }
       }
 
@@ -858,7 +863,7 @@ function loadAndExtract(url, spec) {
     // much longer total ceiling.
     loadWatchdog = setTimeout(() => {
       if (settled || loadFinished) return;
-      resetReader();
+      if (!existingWin) resetReader();
       settle({
         ok: false,
         error:
@@ -867,7 +872,7 @@ function loadAndExtract(url, spec) {
     }, LOAD_TIMEOUT_MS + 10000);
 
     timer = setTimeout(() => {
-      resetReader();
+      if (!existingWin) resetReader();
       settle({
         ok: false,
         error:
@@ -1019,6 +1024,69 @@ function titleForUrl(url) {
   return job;
 }
 
+// Create a brand-new hidden reader window for a single concurrent check. This
+// is what lets up to N checks run at the same time: each check owns its own
+// window instead of sharing the single global reader or waiting in a queue.
+function createTempReader() {
+  const temp = new BrowserWindow({
+    show: false,
+    width: 1280,
+    height: 900,
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      images: true,
+      backgroundThrottling: false,
+      disableDialogs: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+    },
+  });
+
+  const wc = temp.webContents;
+  try {
+    hardenSession(wc.session);
+  } catch (_) {
+    /* session not ready */
+  }
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  wc.on('will-navigate', (event, url) => {
+    if (!/^(https?|data|blob):/i.test(url)) event.preventDefault();
+  });
+  wc.on('will-prevent-unload', (event) => event.preventDefault());
+  wc.on('will-attach-webview', (event) => event.preventDefault());
+  wc.on('login', (event) => event.preventDefault());
+  return temp;
+}
+
+/**
+ * Concurrent version of checkUrl: runs on a brand-new temporary hidden reader
+ * window instead of the shared serialized queue + reader. Creates the window,
+ * runs one check, then destroys it. Callers must bound concurrency (see
+ * src/concurrent-checker.js); nothing inside this function throttles.
+ */
+async function checkUrlConcurrent(url, spec) {
+  let temp = null;
+  try {
+    temp = createTempReader();
+  } catch (err) {
+    return { ok: false, error: 'Could not open a browser window: ' + err.message };
+  }
+
+  try {
+    return await loadAndExtract(url, spec, temp);
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  } finally {
+    try {
+      if (temp && !temp.isDestroyed()) temp.destroy();
+    } catch (_) {
+      /* already gone */
+    }
+  }
+}
+
 /**
  * Load a page and return its readable text, cleaned markup and (in items mode)
  * the parsed item list.
@@ -1097,6 +1165,7 @@ function hashText(text) {
 
 module.exports = {
   checkUrl,
+  checkUrlConcurrent,
   normalizeText,
   hashText,
   extractorSource,

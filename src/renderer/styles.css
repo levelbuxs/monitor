@@ -1925,3 +1925,141 @@ body.modal-open {
   color: #94a3b8;
   background: rgba(148, 163, 184, 0.12);
 }
+
+/* v1.0.3: Notification settings toggles. */
+.notification-settings {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfcff;
+}
+
+.notification-settings h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.notify-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+}
+
+.notify-info {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.notify-info strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.notify-desc {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* v1.0.3: Concurrency slider. */
+.concurrency-settings {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfcff;
+}
+
+.concurrency-settings h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.concurrency-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.concurrency-value {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent-strong);
+}
+
+.concurrency-desc {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+
+.concurrency-settings input[type=range] {
+  width: 100%;
+  margin: 4px 0;
+}
+
+/* v1.0.3: Future notification methods (greyed out placeholders). */
+.future-methods {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.future-methods h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.future-method {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+  opacity: 0.5;
+}
+
+.future-info {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.future-label {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.future-desc {
+  font-size: 11px;
+  color: var(--muted);
+  font-style: italic;
+}
+
+.future-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.12);
+  text-transform: uppercase;
+}

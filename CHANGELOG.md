@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.3
+
+### Added
+
+- **True concurrent checking.** Up to N monitor checks run at the same time instead of one-at-a-time through a single serialized reader. Setting slider `1-10`, default `3`. Checks are staggered ~200ms (clamped 100-300ms) so a burst of checks doesn't hit everything at once.
+- New `checkUrlConcurrent()` in `src/monitor.js`: each check gets its own temporary hidden BrowserWindow (hardened, destroyed afterward) instead of sharing the single serialized `queue` + reader.
+- **Concurrent checker** (`src/concurrent-checker.js`): `setEnabled`, `setConcurrency`, `getConcurrency`, `getStats`; `tick()` respects `isEnabled` (off → effective concurrency 1) and `concurrentChecks < concurrency`. Persists `concurrentCheckerEnabled` + `concurrentCheckerConcurrency`.
+- **Background page pool** (`src/page-pool.js`): up to N hidden warm pages (default 3, clamped 1-10); `setEnabled`, `acquire`, `release`, `showPage`, `setMaxPages`, `getMaxPages`, `getStats`, `shutdown`. Pages created lazily, reused warm, navigated only when URL differs, released to pool. Persists `pagePoolEnabled`, `pagePoolMaxPages`, `pagePoolPrewarm`.
+- **Notification center** (`src/notification-center.js`): `playSound`, `showTaskbar`, `openPage`, `setAction`, `getAction`, `setSettings`, `getSettings`, `getAvailableMethods`, `setEnabled`. 
+- **Notification delivery rework.** On change, all enabled methods fire; if `monitor.notifyAction` is `sound` / `taskbar` / `openPage` / `none`, only that method fires; `monitor.notify=false` opts out. Three independently toggleable methods in UI: **Sound**, **Taskbar notification**, **Open web page**. Open-page shows the already-loaded pooled page instantly (`pagePool.acquire(url)` + `pagePool.showPage()` + `release()`), no new browser session + reload.
+- **Greyed-out future notification methods** in UI + module stubs: Telegram, Android, SMS, WhatsApp, Discord, + any others. Not implemented; shown as "unavailable" / commented-out stubs. Reserved for v1.0.4+.
+- **Monetization reserved code** (`src/monetization-stub.js`): entirely commented-out stubs for `init`, `isAuthenticated`, `startTrial`, `checkSubscription`, `gateFeature`, `showLoginPage`, payment webhooks; documents free / pro / enterprise tiers, login/signup, 14-day free trial, Stripe/PayPal, feature gating. No runtime effect. Login/signup page not built; reserved commented-out. For now Driftwatch stays free.
+- Per-monitor `notifyAction` IPC (`monitor:set-notify-action`, `monitor:get-notify-action`) with renderer-ready hooks. 
+- Verbose comments on all new code explaining what each line does and why.
+
+### Changed
+
+- `checkMonitor` always runs through `concurrentChecker.checkWithPool()`; uses concurrent checking when enabled else falls back to serialized `checkUrl`. 
+- `checkMonitor` failure + error paths preserve `inFlight` safety and notify accordingly.
+- Renderer settings panel adds module toggles + concurrency + notification + coming-soon sections (responsive + accessible + reduced-motion).
+- `pagePool.shutdown()` runs on quit.
+- `history-app` / `app-behavior` flaky retries noted; no regressions introduced (verified against v1.0.2 worktree which exhibits same flakiness).
+
 ## 1.0.2
 
 ### Added

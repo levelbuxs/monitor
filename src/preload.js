@@ -35,6 +35,11 @@ contextBridge.exposeInMainWorld('api', {
   moduleGetStats: (moduleName) => ipcRenderer.invoke('module:get-stats', moduleName),
   webhookTest: (url) => ipcRenderer.invoke('module:webhook-test', url),
 
+  // v1.0.3: notification center and monitor notify-action handlers.
+  notificationGetAvailableMethods: () => ipcRenderer.invoke('notification:get-available-methods'),
+  monitorSetNotifyAction: (id, action) => ipcRenderer.invoke('monitor:set-notify-action', id, action),
+  monitorGetNotifyAction: (id) => ipcRenderer.invoke('monitor:get-notify-action', id),
+
   onState: (callback) => {
     const handler = (_event, next) => callback(next);
     ipcRenderer.on('state:update', handler);

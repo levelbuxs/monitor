@@ -1,13 +1,13 @@
 {
   "name": "driftwatch",
   "productName": "Driftwatch",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Desktop web page change monitor with selector tracking, schedules, version history and notifications",
   "main": "src/main.js",
   "private": true,
   "scripts": {
     "start": "electron .",
-    "test": "node test/diff.test.js && node test/store.test.js && node test/history.test.js && node test/normalize.test.js && node test/changes.test.js && node test/window-shape.test.js",
+    "test": "node test/diff.test.js && node test/store.test.js && node test/history.test.js && node test/webhook.test.js && node test/check-log.test.js && node test/domain-limit.test.js && node test/monetization-stub.test.js && node test/page-pool.test.js && node test/concurrent-checker.test.js && node test/notification-center.test.js && node test/normalize.test.js && node test/changes.test.js && node test/window-shape.test.js",
     "smoke": "electron test/smoke.js",
     "test:ui": "electron test/renderer-check.js",
     "test:tray": "electron test/tray-check.js",
