@@ -7,5 +7,14 @@
     "sourceSha256": "cf898b221027e12b253dae49a00f569249cfe626ec118b764ad195a4147fb995",
     "portable": "releases/Driftwatch-v1.0.0-portable.exe",
     "portableSha256": "16c55fe20335166d0436cd6098cdce508dbe6fc1ee78d81a9966d96dd4ce8c71"
+  },
+  {
+    "version": "1.0.1",
+    "tag": "v1.0.1",
+    "createdAt": "2026-12-07T04:50:06.525Z",
+    "source": "versions/Driftwatch-v1.0.1-source.zip",
+    "sourceSha256": "adcfee998756425154989e8f1bb6b252612f3f4c7223818aaacc50cf3b67f35e",
+    "portable": "releases/Driftwatch-v1.0.1-portable.exe",
+    "portableSha256": "58f8b14d8bb2ba3c28e4c9f3a1ce3ba4432f0e0ddde10b0486ee47c6685628a8"
   }
 ]
