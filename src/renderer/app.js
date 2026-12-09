@@ -10,6 +10,7 @@ const els = {
   summary: document.getElementById('summary'),
   addBtn: document.getElementById('addBtn'),
   profilesBtn: document.getElementById('profilesBtn'),
+  communityBtn: document.getElementById('communityBtn'),
   profilePickerRoot: document.getElementById('profilePickerRoot'),
   modalRoot: document.getElementById('modalRoot'),
   banner: document.getElementById('pausedBanner'),
@@ -1021,6 +1022,13 @@ function changedItems(monitor) {
     .filter(Boolean);
 }
 
+function removedItems(monitor) {
+  const previousItems = (monitor.versions && monitor.versions[0] && monitor.versions[0].items) || [];
+  const currentItems = (monitor.current && monitor.current.items) || [];
+  const currentKeys = new Set(currentItems.map((entry) => entry && entry.key));
+  return previousItems.filter((entry) => entry && entry.key && !currentKeys.has(entry.key));
+}
+
 function additionsBetween(previous, current) {
   const ops = window.DiffText.diffWords(String(previous || '').slice(0, 4000), String(current || '').slice(0, 4000));
   return ops
@@ -1076,30 +1084,20 @@ function previewDiff(monitor, node) {
 
   if (monitor.watchMode === 'items') {
     const added = addedItems(monitor);
-    if (added.length) {
-      added.slice(0, 2).forEach((entry) => {
-        const line = el('div', 'item-line');
-        line.append(
-          el('span', 'item-tag', 'NEW'),
-          el('span', null, shorten(entry.title, 90) + (entry.price ? ' — ' + entry.price : ''))
-        );
-        node.append(line);
-      });
-      if (added.length > 2) node.append(el('div', 'item-more', '+' + (added.length - 2) + ' more new'));
-      return;
-    }
-
     const moved = changedItems(monitor);
-    if (moved.length) {
-      moved.slice(0, 2).forEach((entry) => {
-        const line = el('div', 'item-line');
-        line.append(
-          el('span', 'item-tag changed', 'PRICE'),
-          el('span', null, shorten(entry.title, 80) + ' — ' + entry.price + ' (was ' + entry.oldPrice + ')')
-        );
-        node.append(line);
-      });
-      if (moved.length > 2) node.append(el('div', 'item-more', '+' + (moved.length - 2) + ' more changed'));
+    const removed = removedItems(monitor);
+    const appendItemChanges = (entries, tag, className, format, moreLabel) => {
+      if (!entries.length) return;
+      const line = el('div', 'item-line');
+      line.append(el('span', 'item-tag' + (className ? ' ' + className : ''), tag), el('span', null, format(entries[0])));
+      if (entries.length > 1) line.append(el('span', 'item-more', '+' + (entries.length - 1) + ' more ' + moreLabel));
+      node.append(line);
+    };
+    if (added.length || moved.length || removed.length) {
+      node.classList.add('is-item-diff');
+      appendItemChanges(added, 'NEW', '', (entry) => shorten(entry.title, 90) + (entry.price ? ' — ' + entry.price : ''), 'new');
+      appendItemChanges(moved, 'PRICE', 'changed', (entry) => shorten(entry.title, 80) + ' — ' + entry.price + ' (was ' + entry.oldPrice + ')', 'changed');
+      appendItemChanges(removed, 'REMOVED', 'removed', (entry) => shorten(entry.title, 90) + (entry.price ? ' — ' + entry.price : ''), 'removed');
       return;
     }
   }
@@ -1256,6 +1254,174 @@ function updateTimes() {
 function deleteMonitor(monitor) {
   const ok = window.confirm('Delete "' + monitor.name + '"? Its saved versions will be removed too.');
   if (ok) bridge.removeMonitor(monitor.id);
+}
+
+/* -------------------------------------------------------- community account */
+
+function openCommunitySettings() {
+  if (typeof bridge.communityGetAccount !== 'function') {
+    showToast('Community sign-in requires the updated desktop application.');
+    return;
+  }
+
+  const panel = el('section', 'modal community-account-modal');
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-modal', 'true');
+  panel.setAttribute('aria-labelledby', 'communityTitle');
+  const header = el('div', 'modal-head');
+  const headText = el('div', 'modal-head-text');
+  const title = el('h2', null, 'Driftwatch Community');
+  title.id = 'communityTitle';
+  headText.append(title, el('p', 'sub', 'Connect an account to publish selected Walmart item monitors.'));
+  const close = button('×', 'icon-btn', () => closeModal());
+  close.setAttribute('aria-label', 'Close Community settings');
+  close.title = 'Close';
+  header.append(headText, close);
+
+  const body = el('div', 'community-account-body');
+  const serverLabel = el('label', 'community-field');
+  serverLabel.append(el('strong', null, 'Community site address'));
+  const serverInput = document.createElement('input');
+  serverInput.type = 'url';
+  serverInput.autocomplete = 'url';
+  serverInput.placeholder = 'https://community.example.com';
+  serverLabel.append(serverInput, el('small', null, 'Use the HTTPS site origin. Localhost is allowed for testing.'));
+  const serverRow = el('div', 'community-server-row');
+  const serverMessage = el('p', 'community-status', 'Not connected.');
+  serverMessage.setAttribute('role', 'status');
+  const saveServer = button('Save address', 'btn btn-ghost btn-sm', async () => {
+    const result = await bridge.communitySetBaseUrl(serverInput.value.trim());
+    if (!result || !result.ok) {
+      serverMessage.textContent = (result && result.error) || 'Could not save the site address.';
+      serverMessage.classList.add('is-error');
+      return;
+    }
+    serverInput.value = result.baseUrl;
+    serverMessage.classList.remove('is-error');
+    serverMessage.textContent = result.baseUrl ? 'Site address saved.' : 'Community site address cleared.';
+    await refreshAccount();
+  });
+  serverRow.append(saveServer);
+  body.append(serverLabel, serverRow, serverMessage);
+
+  const identity = el('div', 'community-identity');
+  const loginForm = el('form', 'community-login-form');
+  const identifierLabel = el('label', 'community-field');
+  identifierLabel.append(el('strong', null, 'Username or email'));
+  const identifier = document.createElement('input');
+  identifier.type = 'text';
+  identifier.autocomplete = 'username';
+  identifier.required = true;
+  identifier.maxLength = 254;
+  identifierLabel.append(identifier);
+  const passwordLabel = el('label', 'community-field');
+  passwordLabel.append(el('strong', null, 'Password'));
+  const password = document.createElement('input');
+  password.type = 'password';
+  password.autocomplete = 'current-password';
+  password.required = true;
+  password.maxLength = 128;
+  passwordLabel.append(password);
+  const rememberLabel = el('label', 'community-remember');
+  const remember = document.createElement('input');
+  remember.type = 'checkbox';
+  rememberLabel.append(remember, el('span', null, 'Remember me on this device'));
+  const loginButton = el('button', 'btn btn-primary', 'Sign in');
+  loginButton.type = 'submit';
+  const createAccount = button('Create an account on the Community site', 'btn btn-ghost btn-sm', async () => {
+    const result = await bridge.communitySetBaseUrl(serverInput.value.trim());
+    if (!result || !result.ok) {
+      serverMessage.textContent = (result && result.error) || 'Save a valid site address first.';
+      serverMessage.classList.add('is-error');
+      return;
+    }
+    serverInput.value = result.baseUrl;
+    const opened = await bridge.communityOpenSite();
+    if (!opened || !opened.ok) {
+      serverMessage.textContent = (opened && opened.error) || 'Could not open the site.';
+      serverMessage.classList.add('is-error');
+    }
+  });
+  const message = el('p', 'community-status', '');
+  message.setAttribute('role', 'status');
+  loginForm.append(identifierLabel, passwordLabel, rememberLabel, loginButton, createAccount, message);
+  loginForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    loginButton.disabled = true;
+    message.textContent = 'Signing in…';
+    message.classList.remove('is-error');
+    const baseResult = await bridge.communitySetBaseUrl(serverInput.value.trim());
+    if (!baseResult || !baseResult.ok) {
+      message.textContent = (baseResult && baseResult.error) || 'Save a valid site address first.';
+      message.classList.add('is-error');
+      loginButton.disabled = false;
+      return;
+    }
+    serverInput.value = baseResult.baseUrl;
+    const result = await bridge.communityLogin({
+      identifier: identifier.value.trim(),
+      password: password.value,
+      rememberMe: remember.checked,
+    });
+    loginButton.disabled = false;
+    if (!result || !result.ok) {
+      message.textContent = (result && result.error) || 'Sign-in failed.';
+      message.classList.add('is-error');
+      return;
+    }
+    password.value = '';
+    message.textContent = '';
+    await refreshAccount();
+  });
+
+  const signedIn = el('div', 'community-signed-in');
+  signedIn.hidden = true;
+  const userLabel = el('strong', null, '');
+  const statsLabel = el('span', null, '');
+  const signOut = button('Sign out', 'btn btn-ghost btn-sm', async () => {
+    signOut.disabled = true;
+    const result = await bridge.communityLogout();
+    signOut.disabled = false;
+    if (!result || !result.ok) {
+      serverMessage.textContent = (result && result.error) || 'Sign out failed.';
+      serverMessage.classList.add('is-error');
+      return;
+    }
+    await refreshAccount();
+  });
+  const openSite = button('Open Community website', 'btn btn-ghost btn-sm', () => bridge.communityOpenSite());
+  signedIn.append(userLabel, statsLabel, openSite, signOut);
+  identity.append(loginForm, signedIn);
+  body.append(identity, el('p', 'community-security-note', 'With Remember me selected, your token is encrypted using operating-system secure storage. Otherwise it stays in memory for this app session only. Product sharing is separately opt-in on each item monitor.'));
+  panel.append(header, body);
+  showModal(panel);
+
+  async function refreshAccount() {
+    const result = await bridge.communityGetAccount();
+    if (!panel.isConnected) return;
+    serverInput.value = result && result.baseUrl ? result.baseUrl : serverInput.value;
+    const connected = !!(result && result.connected && result.user);
+    loginForm.hidden = connected;
+    signedIn.hidden = !connected;
+    if (connected) {
+      userLabel.textContent = 'Connected as ' + result.user.username;
+      const activeProducts = result.stats && Number(result.stats.activeProducts) || 0;
+      statsLabel.textContent = activeProducts + (activeProducts === 1 ? ' public product' : ' public products');
+      serverMessage.textContent = 'Account connected.';
+      serverMessage.classList.remove('is-error');
+    } else if (result && result.error) {
+      serverMessage.textContent = result.error;
+      serverMessage.classList.add('is-error');
+    } else {
+      serverMessage.textContent = serverInput.value ? 'Not signed in.' : 'Enter the Community site address first.';
+      serverMessage.classList.remove('is-error');
+    }
+  }
+
+  refreshAccount().catch((error) => {
+    serverMessage.textContent = error && error.message ? error.message : 'Could not read Community account state.';
+    serverMessage.classList.add('is-error');
+  });
 }
 
 /* ------------------------------------------------------------------- modals */
@@ -1850,6 +2016,7 @@ els.addBtn.addEventListener('click', () => {
   window.DriftwatchForm.open(null);
 });
 if (els.profilesBtn) els.profilesBtn.addEventListener('click', openProfilePicker);
+if (els.communityBtn) els.communityBtn.addEventListener('click', openCommunitySettings);
 els.resumeAll.addEventListener('click', () => bridge.setPausedAll(false));
 if (els.winMin) els.winMin.addEventListener('click', () => bridge.windowMinimize());
 if (els.winMax) els.winMax.addEventListener('click', () => bridge.windowToggleMaximize());

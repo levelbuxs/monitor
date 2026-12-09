@@ -222,6 +222,10 @@
                 <input id="f-item-price" type="text" spellcheck="false" placeholder=".price" value="${esc(m.itemPriceSelector || '')}" />
               </div>
             </div>
+            <label class="check item-check community-share-option" id="f-share-walmart-row" ${m.watchMode === 'items' ? '' : 'hidden'}>
+              <input id="f-share-walmart" type="checkbox" ${m.shareWalmart === true ? 'checked' : ''} />
+              <span><strong>Share Walmart products with the Community</strong><small>Only on walmart.com item monitors. Your username and each item's title, price, Walmart link and image may be public. Empty or invalid captures will not overwrite the shared list.</small></span>
+            </label>
           </section>
 
           <section class="panel-card ignore-panel">
@@ -387,6 +391,8 @@
     const excludeBadge = panel.querySelector('#exclude-badge');
     const itemsToggle = panel.querySelector('#f-items');
     const itemFields = panel.querySelector('.item-fields');
+    const shareToggle = panel.querySelector('#f-share-walmart');
+    const shareRow = panel.querySelector('#f-share-walmart-row');
     const itemTitleInput = panel.querySelector('#f-item-title');
     const itemPriceInput = panel.querySelector('#f-item-price');
     const intervalValue = panel.querySelector('#f-interval-value');
@@ -797,6 +803,7 @@
 
     itemsToggle.addEventListener('change', () => {
       itemFields.hidden = !itemsToggle.checked;
+      shareRow.hidden = !itemsToggle.checked;
       if (itemsToggle.checked && !parts.length) {
         parts.push({ label: '', selector: '' });
         renderParts(0);
@@ -840,6 +847,7 @@
         extraSelectors: working.slice(1).map(partLine).filter(Boolean),
         excludeSelectors: excludes.map((line) => String(line).trim()).filter(Boolean),
         watchMode: itemsToggle.checked ? 'items' : 'page',
+        shareWalmart: itemsToggle.checked && shareToggle.checked,
         itemTitleSelector: itemTitleInput.value.trim(),
         itemPriceSelector: itemPriceInput.value.trim(),
         settleMs: Math.round(settleSec * 1000),

@@ -1,0 +1,160 @@
+DRIFTWATCH / COMMUNITY — BRANCH HANDOFF
+========================================
+
+Prepared by: Arena.ai Agent Mode
+As of: 2026-12-09 (UTC)
+Branch: arena/b1607dd1-monitor (active)
+Base commit: da4412924e2c372aff6bafe877b1a6935f464218
+
+PURPOSE AND PROVENANCE
+----------------------
+This file is a human- and model-readable handoff for work contributed by
+Arena.ai Agent Mode on this branch. It records the Community website, its
+realtime path, and the desktop-to-Community integration, plus related tests and
+documentation. It does not claim that Arena.ai authored the pre-existing
+Driftwatch desktop application. Source code and tests are authoritative; this
+summary can become stale as the branch changes.
+
+PROJECT SHAPE
+-------------
+- The repository's primary application is a Windows Electron desktop monitor.
+  The root README describes running, packaging, data/history, and rollback.
+- The optional hosted Community service is in community/. It is a separate
+  Node.js service with a SQLite database and static HTML/CSS/JavaScript; it is
+  not bundled into the Windows portable executable.
+- The desktop integration is behind main-process IPC. Renderer code does not
+  receive the Community bearer token.
+- The Community frontend currently uses plain browser JavaScript without a
+  build framework. Its main app.js is still a relatively large, mixed-purpose
+  file; further modularization is a planned improvement, not completed work.
+
+WORK CONTRIBUTED ON THIS BRANCH
+-------------------------------
+
+1. Hosted Community service
+   - Added account registration, login, logout, remember-me sessions, public
+     profiles, account stats, a public product catalog/search, and a leaderboard.
+   - Added manual product creation and owner-only edit, publish/unshare, and
+     delete operations, plus owner-scoped synchronization from desktop monitor
+     snapshots.
+   - Sharing is opt-in. Incomplete or invalid snapshots are not treated as
+     successful full snapshots. Deleted/unshared products are protected from
+     silently reappearing through later syncs.
+   - Product limits currently include 300 products per monitor snapshot and
+     500 active products per account.
+   - Main implementation files: community/server/auth.js, config.js, db.js,
+     index.js, products.js, rate-limiter.js, security.js, and realtime.js.
+     Browser UI files: community/public/index.html, app.js, and styles.css.
+
+2. Realtime Community updates
+   - Added GET /api/events using Server-Sent Events. Events are invalidations,
+     not product/account payloads; the browser refetches through existing APIs.
+   - Public catalog changes reach connected visitors. Private account changes
+     are scoped to the owner's authenticated sessions.
+   - The UI coalesces refreshes, keeps unchanged DOM cards, displays connection
+     status, and handles reconnect/resync. Session streams close on logout or
+     expiration. Product last-checked changes also invalidate public views.
+   - The hub uses heartbeats, connection limits, backpressure handling, and
+     in-process fan-out. This design is for one service instance; multi-instance
+     hosting needs shared event distribution and rate limiting.
+
+3. Desktop sharing integration
+   - Added src/community-client.js and integrated it through src/main.js,
+     src/preload.js, src/store.js, and Community-related renderer UI/CSS.
+   - Added Community site-origin validation, login/logout IPC, opt-in sharing
+     on eligible Walmart item monitors, asynchronous snapshot sync after
+     successful captures, per-source sync serialization, and unshare behavior
+     when sharing is disabled or a monitor is removed.
+   - Remember-me tokens are encrypted through Electron safeStorage when
+     available; otherwise the session remains in memory. Sharing defaults off.
+   - Added item change previews/alerts (new, updated, removed) and validation so
+     an invalid monitor edit does not partially mutate its in-memory state.
+
+4. Security, documentation, and tests
+   - Added production HTTPS/origin checks, host-only Secure cookies, CSRF and
+     same-origin controls, scrypt password hashing, rate limits, request/body
+     limits, proxy-header validation, restrictive SQLite permissions, and
+     Walmart URL/image-host restrictions.
+   - Added Community API/config/database/security/realtime tests and desktop
+     Community-client/regression tests.
+   - Updated README.md, CHANGELOG.md, and community/README.md with product,
+     hosting, security, and live-update guidance. README.md now links to this
+     handoff and distinguishes desktop verification from Community tests.
+
+KEY FILE MAP
+------------
+- README.md: top-level desktop and optional Community documentation.
+- community/README.md: Community setup, deployment requirements, API outline,
+  sharing rules, live updates, and current limitations.
+- community/public/app.js: website state, API calls, views, forms, rendering,
+  and EventSource client. This is the main frontend modularization target.
+- community/server/index.js: HTTP server, security/routing and lifecycle.
+- community/server/products.js: product validation, sync, CRUD, stats, profiles,
+  and leaderboard calculations.
+- community/server/realtime.js: SSE hub and session-scoped stream lifecycle.
+- community/test/: Community API and unit regression coverage.
+- src/community-client.js: desktop-side Community API client and token handling.
+- src/main.js, src/preload.js, src/store.js, src/renderer/: desktop IPC,
+  persistence, settings, sharing control, and item-change UI.
+- test/: desktop and Community-client regression tests.
+
+VERIFICATION RECORDED
+---------------------
+- Latest Community test run: npm test --prefix community — 22/22 passed.
+- JavaScript syntax checks and git diff --check passed for the realtime work.
+- npm audit --prefix community --audit-level=low reported 0 known vulnerabilities
+  at the time of the last check. This is not a security audit of the application.
+- Runtime smoke checks on the local preview returned HTTP 200 for / and
+  /api/health, produced SSE ready/resync frames, and rejected a mismatched
+  cross-origin event request with HTTP 403.
+- Targeted desktop tests for community-client, changes, and store passed in an
+  earlier verification run.
+- The full Electron-dependent root suite was not verified in this environment:
+  prior attempts could not load the electron module. The Community suite is
+  separate from the root desktop verify script.
+- No production hosting provider/domain has been configured or deployed.
+
+KNOWN LIMITATIONS AND UNCONFIRMED PRODUCT DECISIONS
+---------------------------------------------------
+- Hosting provider, domain, budget, and production deployment are undecided.
+- Walmart and Node.js 22.22+ are current implementation defaults, not confirmed
+  long-term product decisions. The current product validation supports Walmart.
+- The relationship between local desktop profiles and hosted accounts, final
+  product schema, and preferred publishing workflow still need confirmation.
+- The current service has no email delivery, email verification, or password
+  reset flow. CAPTCHA is not implemented. These are documented limitations;
+  decide the account-recovery and abuse controls before a broad public launch.
+- Realtime fan-out and rate limiting are per process. Keep a single instance for
+  the initial deployment unless shared infrastructure is intentionally added.
+- Community API tests exist, but browser-based end-to-end and accessibility/
+  visual verification of the website still need to be added/run.
+- Public search uses contains-style matching. If the catalog becomes large,
+  measure query plans and consider full-text search rather than optimizing early.
+
+RECOMMENDED NEXT STEPS
+----------------------
+1. Add a browser-level smoke suite for registration/sign-in, product publish and
+   unshare/delete, desktop sync, live updates across two sessions, reconnect,
+   and logout/session expiry.
+2. Make a combined verification command that runs both the Community suite and
+   the desktop suite when Electron is available.
+3. Refactor community/public/app.js incrementally into browser-native modules:
+   shared API/state utilities, auth/session, realtime, catalog, account/product
+   management, profile, and leaderboard. Preserve behavior and test after each
+   extraction; avoid a framework rewrite unless needed.
+4. Only then do the visual/accessibility/responsive browser audit and resolve
+   issues it finds.
+5. Confirm hosting, marketplace, account/profile relationship, and publishing
+   choices before adding features that depend on them.
+6. For public launch, plan email verification/recovery, privacy/terms, abuse
+   handling, persistent backups with a restore drill, HTTPS/proxy configuration,
+   and operational monitoring.
+
+GUIDANCE FOR THE NEXT MODEL
+---------------------------
+Read README.md, community/README.md, and this handoff, then inspect the current
+Git status and source before changing anything. Continue on the active branch;
+do not assume the unconfirmed decisions above have been approved. Prefer small,
+tested feature modules with explicit contracts. Keep the existing desktop app
+behavior stable, and focus planned work on community/public, community/server,
+and their tests unless a desktop integration change is required.

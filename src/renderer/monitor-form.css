@@ -506,6 +506,12 @@
   margin-top: 10px;
 }
 
+.community-share-option {
+  border-color: #c9d6ff;
+  border-style: solid;
+  background: #f5f7ff;
+}
+
 /* ---------------------------------------------------------------- schedule */
 
 .field-label {

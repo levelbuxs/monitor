@@ -1,5 +1,5 @@
 // Turns two snapshots into the short text used for alerts and previews.
-// Additions only: removals are deliberately ignored everywhere here.
+// Product lists expose additions, removals, and price changes as separate facts.
 
 const DiffText = require('./renderer/diff');
 
@@ -26,6 +26,22 @@ function addedItemsText(previousItems, items) {
       return price ? title + ' — ' + price : title;
     })
     .filter(Boolean)
+    .join('\n')
+    .slice(0, 2000);
+}
+
+function removedItemsText(previousItems, items) {
+  if (!Array.isArray(previousItems) || !previousItems.length) return '';
+  const currentKeys = new Set((Array.isArray(items) ? items : []).map((item) => item && item.key));
+  return previousItems
+    .filter((item) => item && item.key && !currentKeys.has(item.key))
+    .map((item) => {
+      const title = String(item.title || '').trim();
+      const price = String(item.price || '').trim();
+      return title ? (price ? title + ' — ' + price : title) : '';
+    })
+    .filter(Boolean)
+    .map((line) => 'Removed: ' + line)
     .join('\n')
     .slice(0, 2000);
 }
@@ -76,4 +92,4 @@ function addedPartsText(previousParts, parts) {
   return chunks.join('\n').slice(0, 2000);
 }
 
-module.exports = { addedText, addedItemsText, changedItemsText, addedPartsText };
+module.exports = { addedText, addedItemsText, removedItemsText, changedItemsText, addedPartsText };

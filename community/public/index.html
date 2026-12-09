@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b1020" />
+    <title>Driftwatch Community</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="Driftwatch Community home">
+        <span class="brand-mark" aria-hidden="true">D</span>
+        <span><strong>Driftwatch</strong><small>Community</small></span>
+      </a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <button class="nav-link is-active" type="button" data-view="products">Shared products</button>
+        <button class="nav-link" type="button" data-view="leaderboard">Leaderboard</button>
+        <button class="nav-link" type="button" data-view="account">My account</button>
+      </nav>
+      <div class="header-account">
+        <span id="realtime-status" class="realtime-status is-connecting" role="status" aria-label="Connecting to live product and stats updates" title="Connecting to live product and stats updates">
+          <i class="realtime-dot" aria-hidden="true"></i><span class="realtime-label">Connecting</span>
+        </span>
+        <span id="signed-in-label" class="signed-in-label">Browsing publicly</span>
+        <button id="header-account-button" class="button button-outline button-small" type="button" data-view="account">Sign in</button>
+      </div>
+    </header>
+
+    <main class="page-shell">
+      <section id="products-view" class="view is-visible" aria-labelledby="products-title">
+        <div class="hero-row">
+          <div>
+            <p class="eyebrow">Community product watch</p>
+            <h1 id="products-title">Products worth keeping an eye on.</h1>
+            <p class="hero-copy">Shared Walmart product listings, refreshed by Driftwatch users. See who shared them and when they were last checked.</p>
+          </div>
+          <div class="hero-stat"><span id="public-product-count">—</span><small>products shared</small></div>
+        </div>
+        <div class="toolbar">
+          <label class="search-box">
+            <span class="sr-only">Search shared products</span>
+            <span aria-hidden="true">⌕</span>
+            <input id="product-search" type="search" maxlength="80" placeholder="Search products or keywords" autocomplete="off" />
+          </label>
+          <span id="product-results-label" class="muted-label">Latest updates</span>
+        </div>
+        <div id="product-grid" class="product-grid" aria-live="polite"></div>
+        <div id="product-empty" class="empty-state" hidden>
+          <span class="empty-icon" aria-hidden="true">⌕</span>
+          <h2>No products found</h2>
+          <p>Try another keyword, or sign in and share a product with the community.</p>
+          <button class="button button-primary" type="button" data-view="account">Go to my account</button>
+        </div>
+        <div class="pagination-row">
+          <button id="previous-page" class="button button-outline button-small" type="button" disabled>Previous</button>
+          <span id="page-label" class="muted-label">Page 1</span>
+          <button id="next-page" class="button button-outline button-small" type="button" disabled>Next</button>
+        </div>
+      </section>
+
+      <section id="leaderboard-view" class="view" aria-labelledby="leaderboard-title" hidden>
+        <div class="section-heading">
+          <p class="eyebrow">Community contributors</p>
+          <h1 id="leaderboard-title">The people keeping watch.</h1>
+          <p class="hero-copy">Ranks are based on the number of active products each person has chosen to share. Updates are counted by the server.</p>
+        </div>
+        <div id="leaderboard-list" class="leaderboard-list" aria-live="polite"></div>
+        <div id="leaderboard-empty" class="empty-state compact" hidden>
+          <h2>The leaderboard is ready for its first contributor.</h2>
+          <p>Share a product to appear here.</p>
+        </div>
+      </section>
+
+      <section id="profile-view" class="view" aria-labelledby="profile-title" hidden>
+        <div class="section-heading public-profile-heading">
+          <div>
+            <p class="eyebrow">Community contributor</p>
+            <h1 id="profile-title">Public profile</h1>
+            <p class="hero-copy" id="profile-subtitle">Shared products and public contribution stats.</p>
+          </div>
+          <button class="button button-outline button-small" type="button" data-view="products">Back to products</button>
+        </div>
+        <div id="profile-stats" class="stats-grid"></div>
+        <h2 class="profile-products-heading">Public Walmart products</h2>
+        <div id="profile-product-grid" class="product-grid" aria-live="polite"></div>
+        <div id="profile-empty" class="empty-state compact" hidden><p>This contributor has no active public products.</p></div>
+      </section>
+
+      <section id="account-view" class="view" aria-labelledby="account-title" hidden>
+        <div class="section-heading account-heading">
+          <div>
+            <p class="eyebrow">Your Driftwatch community account</p>
+            <h1 id="account-title">Your products. Your choice.</h1>
+            <p class="hero-copy">Sharing is off by default. Choose which Walmart products become public; only your username and the product details are shown.</p>
+          </div>
+          <button id="logout-button" class="button button-outline button-small" type="button" hidden>Sign out</button>
+        </div>
+
+        <div id="auth-panel" class="auth-panel">
+          <div class="auth-intro">
+            <div class="auth-icon" aria-hidden="true">↗</div>
+            <h2>Join the community</h2>
+            <p>Create an account to publish selected products, track your contributions, and earn a leaderboard rank.</p>
+          </div>
+          <div class="auth-card">
+            <div class="auth-tabs" role="tablist" aria-label="Account action">
+              <button class="auth-tab is-active" type="button" role="tab" aria-selected="true" data-auth-mode="login">Sign in</button>
+              <button class="auth-tab" type="button" role="tab" aria-selected="false" data-auth-mode="register">Create account</button>
+            </div>
+            <form id="login-form" class="auth-form">
+              <label>Username or email<input name="identifier" type="text" maxlength="254" autocomplete="username" required /></label>
+              <label>Password<input name="password" type="password" minlength="10" maxlength="128" autocomplete="current-password" required /></label>
+              <label class="check-row"><input name="rememberMe" type="checkbox" /><span>Remember me on this device</span></label>
+              <button class="button button-primary button-wide" type="submit">Sign in</button>
+              <p class="form-message" id="login-message" role="status" aria-live="polite"></p>
+            </form>
+            <form id="register-form" class="auth-form" hidden>
+              <label>Username<input name="username" type="text" minlength="3" maxlength="24" pattern="[A-Za-z0-9_-]{3,24}" autocomplete="username" required /><small>3–24 letters, numbers, underscores, or hyphens.</small></label>
+              <label>Email<input name="email" type="email" maxlength="254" autocomplete="email" required /></label>
+              <label>Password<input name="password" type="password" minlength="10" maxlength="128" autocomplete="new-password" required /><small>Use at least 10 characters.</small></label>
+              <label class="check-row"><input name="rememberMe" type="checkbox" /><span>Remember me on this device</span></label>
+              <button class="button button-primary button-wide" type="submit">Create account</button>
+              <p class="form-message" id="register-message" role="status" aria-live="polite"></p>
+            </form>
+            <p class="privacy-note">No CAPTCHA. Sign-in attempts are rate-limited to help protect accounts.</p>
+          </div>
+        </div>
+
+        <div id="account-dashboard" hidden>
+          <div class="stats-grid" id="account-stats"></div>
+          <div class="dashboard-grid">
+            <section class="panel-card">
+              <div class="panel-heading">
+                <div><p class="eyebrow">Publish a product</p><h2 id="product-form-title">Add a Walmart product</h2></div>
+                <span class="privacy-badge">Private until checked</span>
+              </div>
+              <form id="product-form" class="product-form">
+                <input name="productId" type="hidden" />
+                <label>Product name<input name="title" type="text" maxlength="240" required placeholder="Product title" /></label>
+                <div class="form-split">
+                  <label>Price<input name="price" type="text" maxlength="40" placeholder="$19.99" /></label>
+                  <label>Currency<input name="currency" type="text" maxlength="3" value="USD" /></label>
+                </div>
+                <label>Product link<input name="url" type="url" maxlength="2048" required placeholder="https://www.walmart.com/..." /></label>
+                <label>Image link <span class="optional">optional · Walmart-hosted</span><input name="imageUrl" type="url" maxlength="2048" placeholder="https://i5.walmartimages.com/..." /></label>
+                <label>Keywords <span class="optional">optional · comma separated</span><input name="keywords" type="text" maxlength="240" placeholder="brand, category, size" /></label>
+                <label class="check-row share-consent"><input name="isPublic" type="checkbox" /><span><strong>Share this Walmart product publicly</strong><small>Your username and last update time appear with the listing. Turn this off any time.</small></span></label>
+                <div class="form-actions">
+                  <button class="button button-primary" type="submit" id="save-product-button">Save product</button>
+                  <button class="button button-outline" type="button" id="cancel-edit-button" hidden>Cancel edit</button>
+                </div>
+                <p class="form-message" id="product-message" role="status" aria-live="polite"></p>
+              </form>
+            </section>
+            <section class="panel-card owned-panel">
+              <div class="panel-heading"><div><p class="eyebrow">Manage your listings</p><h2>My products</h2></div><span id="owned-count" class="count-pill">0</span></div>
+              <div id="owned-products" class="owned-products"></div>
+              <p id="owned-empty" class="subtle-empty">You have not added a product yet.</p>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <footer class="site-footer">
+        <span>Driftwatch Community</span>
+        <span>Sharing is optional. Product updates are attributed to the account that published them.</span>
+      </footer>
+    </main>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>

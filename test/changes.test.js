@@ -1,7 +1,7 @@
 const assert = require('node:assert');
-const { addedText, addedItemsText, changedItemsText, addedPartsText } = require('../src/changes');
+const { addedText, addedItemsText, removedItemsText, changedItemsText, addedPartsText } = require('../src/changes');
 
-// additions only, never removals
+// Text diffs still report inserted text for the simple additions preview.
 const added = addedText('Price: $42\nIn stock', 'Price: $45\nIn stock');
 assert.strictEqual(added, '$45', 'only the added price should be reported, got ' + JSON.stringify(added));
 assert.strictEqual(addedText('', 'first snapshot'), 'first snapshot');
@@ -15,6 +15,15 @@ const previousItems = [{ key: '/a', title: 'Widget A', price: '$42' }];
 assert.strictEqual(addedItemsText(previousItems, items), 'Widget E — $12');
 assert.strictEqual(addedItemsText([], items), 'Widget A — $45\nWidget E — $12');
 assert.strictEqual(addedItemsText(previousItems, null), '');
+
+// removed products are explicit and include their last known price
+const previousWithTwo = [
+  { key: '/a', title: 'Widget A', price: '$42' },
+  { key: '/b', title: 'Widget B', price: '$19' },
+];
+assert.strictEqual(removedItemsText(previousWithTwo, items), 'Removed: Widget B — $19');
+assert.strictEqual(removedItemsText(previousWithTwo, []), 'Removed: Widget A — $42\nRemoved: Widget B — $19');
+assert.strictEqual(removedItemsText([], items), '');
 
 // a price change on an existing item names the item and the old price
 assert.strictEqual(changedItemsText(previousItems, items), 'Widget A — $45 (was $42)');

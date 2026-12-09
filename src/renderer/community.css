@@ -1,0 +1,18 @@
+/* Account and community publishing controls stay visually separate from page-watch settings. */
+.community-account-modal { max-width: 510px; }
+.community-account-body { display: grid; gap: 13px; padding: 18px 22px 22px; overflow: auto; }
+.community-field { display: grid; gap: 6px; color: var(--ink, #172033); font-size: 12px; font-weight: 650; }
+.community-field input { width: 100%; height: 38px; padding: 0 11px; border: 1px solid var(--line, #dce3ef); border-radius: 9px; outline: none; background: #fff; color: var(--ink, #172033); font: inherit; font-weight: 450; }
+.community-field input:focus { border-color: #8ca2ff; box-shadow: 0 0 0 3px rgba(80, 111, 255, .1); }
+.community-field small { color: var(--muted, #718096); font-size: 10px; font-weight: 450; }
+.community-server-row { display: flex; justify-content: flex-end; }
+.community-status { margin: 0; color: var(--muted, #64748b); font-size: 11px; line-height: 1.45; }
+.community-status.is-error { color: #b4232a; }
+.community-login-form { display: grid; gap: 11px; padding-top: 14px; border-top: 1px solid var(--line, #e4e9f2); }
+.community-remember { display: inline-flex; align-items: center; gap: 8px; color: var(--muted, #64748b); font-size: 11px; }
+.community-remember input { accent-color: var(--accent, #4567ef); }
+.community-signed-in { display: grid; gap: 10px; padding: 16px; border: 1px solid #cce8db; border-radius: 12px; background: #f4fcf8; }
+.community-signed-in strong { color: #135d46; font-size: 15px; }
+.community-signed-in span { color: #567a6d; font-size: 11px; }
+.community-signed-in .btn { justify-self: start; }
+.community-security-note { margin: 0; padding: 11px 12px; border-radius: 10px; background: #f4f6fa; color: #78859a; font-size: 10px; line-height: 1.5; }

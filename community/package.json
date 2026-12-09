@@ -1,0 +1,16 @@
+{
+  "name": "driftwatch-community",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Optional hosted community site and API for Driftwatch product sharing",
+  "engines": {
+    "node": ">=22.22"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "13.2.0"
+  }
+}

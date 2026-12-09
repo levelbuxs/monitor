@@ -21,6 +21,7 @@ assert.deepStrictEqual(added.versions, []);
 assert.deepStrictEqual(added.conditions, { words: [], pattern: '', minAddedChars: 0 });
 assert.strictEqual(added.sound, true);
 assert.strictEqual(added.watchMode, 'page');
+assert.strictEqual(added.shareWalmart, false, 'public product sharing defaults to off');
 assert.deepStrictEqual(added.extraSelectors, []);
 assert.deepStrictEqual(added.excludeSelectors, []);
 assert.strictEqual(added.itemTitleSelector, '');

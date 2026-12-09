@@ -471,6 +471,14 @@ code {
   cursor: default;
 }
 
+.row-preview.is-item-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  -webkit-line-clamp: unset;
+  -webkit-box-orient: initial;
+}
+
 .row-preview .add {
   padding: 0 2px;
   border-radius: 4px;
@@ -552,8 +560,16 @@ code {
 
 .item-line {
   display: flex;
+  min-width: 0;
   gap: 7px;
   align-items: baseline;
+}
+
+.item-line > span:not(.item-tag) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .item-tag {
@@ -572,6 +588,11 @@ code {
   color: #9a5b00;
 }
 
+.item-tag.removed {
+  background: #fde8e8;
+  color: #a3262d;
+}
+
 .part-tag {
   flex: none;
   padding: 1px 6px;
@@ -585,8 +606,10 @@ code {
 }
 
 .item-more {
+  flex: none;
   color: var(--muted);
   font-size: 12px;
+  white-space: nowrap;
 }
 
 .row-side {

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Notification, Tray, nativeImage, ipcMain, shell, screen } = require('electron');
+const { app, BrowserWindow, Menu, Notification, Tray, nativeImage, ipcMain, shell, screen, safeStorage } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const { roundedWindowRects, windowShapeForBounds } = require('./window-shape');
@@ -16,7 +16,7 @@ const { MULTI_PICKER_SCRIPT } = require('./picker-multi-script');
 const { PICKER_STUDIO_SCRIPT } = require('./picker-studio-script');
 const { registerImageProtocol, rewriteAndCache, clearImageCache } = require('./images');
 const DiffText = require('./renderer/diff');
-const { addedText, addedItemsText, changedItemsText, addedPartsText } = require('./changes');
+const { addedText, addedItemsText, removedItemsText, changedItemsText, addedPartsText } = require('./changes');
 const domainLimit = require('./domain-limit');
 const checkLog = require('./check-log');
 const webhook = require('./webhook');
@@ -26,6 +26,7 @@ const pagePool = require('./page-pool');
 const concurrentChecker = require('./concurrent-checker');
 const notificationCenter = require('./notification-center');
 const monetization = require('./monetization-stub'); // all commented out, no runtime effect
+const { CommunityClient } = require('./community-client');
 // v1.0.4 named profiles: pure scheduling helpers + shared validation.
 const {
   normalizeProfileName,
@@ -51,6 +52,7 @@ let pickerWindow = null;
 let tray = null;
 let traySignature = '';
 let store = null;
+let communityClient = null;
 let ticker = null;
 let isQuitting = false;
 let trayHintShown = false;
@@ -87,6 +89,14 @@ function start() {
   screen.on('display-added', scheduleWindowShape);
   screen.on('display-removed', scheduleWindowShape);
   store = new Store(path.join(app.getPath('userData'), 'monitors.json'));
+  // Community sessions are encrypted with the operating system's credential
+  // storage; only the public server origin is kept in the normal settings file.
+  communityClient = new CommunityClient({
+    safeStorage: safeStorage,
+    sessionFile: path.join(app.getPath('userData'), 'community-session.bin'),
+    getBaseUrl: () => store ? store.getSetting('communityApiUrl', '') : '',
+    saveBaseUrl: (value) => { if (store) store.setSetting('communityApiUrl', value); },
+  });
   // Retention is applied before the first save so the backup keeps the
   // pre-prune file.
   pruneAllMonitors();
@@ -618,6 +628,15 @@ function sanitizeUrl(raw) {
   }
 }
 
+function isWalmartUrl(value) {
+  try {
+    const hostname = new URL(String(value || '')).hostname.toLowerCase();
+    return hostname === 'walmart.com' || hostname.endsWith('.walmart.com');
+  } catch (_) {
+    return false;
+  }
+}
+
 function sanitizeSelectors(value, limit = 10) {
   const list = Array.isArray(value) ? value : String(value || '').split('\n');
   const out = [];
@@ -958,11 +977,12 @@ async function checkMonitor(id) {
         current.lastChangedAt = now;
         pruneVersions(current, historyDays());
 
-        const added =
-          addedItemsText(previous.items, items) ||
-          changedItemsText(previous.items, items) ||
-          addedPartsText(previous.parts, parts) ||
-          addedText(previous.text, text);
+        const itemChanges = [
+          addedItemsText(previous.items, items),
+          changedItemsText(previous.items, items),
+          removedItemsText(previous.items, items),
+        ].filter(Boolean).join('\n');
+        const added = itemChanges || addedPartsText(previous.parts, parts) || addedText(previous.text, text);
         if (passesConditions(current, added)) {
           current.lastNotifiedAt = now;
           // v1.0.3: route notifications through the notification center. Three
@@ -1083,6 +1103,14 @@ async function checkMonitor(id) {
         finishedAt: now,
         durationMs: now - (checkStartedAt || now),
         bytes: result.text ? result.text.length : 0,
+      });
+    }
+
+    // Public product uploads are separate from page checks: a slow community
+    // host never delays local history, notifications, or scheduler release.
+    if (result.ok && current.shareWalmart === true && communityClient && current.watchMode === 'items') {
+      communityClient.syncMonitor(current, run.profileId).catch((error) => {
+        console.error('[community] could not sync monitor ' + current.id + ':', error.message);
       });
     }
 
@@ -1420,6 +1448,46 @@ function openPicker(rawUrl, options) {
 function registerIpc() {
   ipcMain.handle('state:get', () => publicState());
 
+  // Community APIs are isolated behind the main process so renderer code never
+  // receives the persisted bearer token or performs a raw network request.
+  ipcMain.handle('community:get-account', async () => {
+    if (!communityClient) return { ok: true, baseUrl: '', connected: false, user: null };
+    const account = await communityClient.getAccount();
+    return Object.assign({ baseUrl: communityClient.getBaseUrl() }, account);
+  });
+  ipcMain.handle('community:set-base-url', (_event, rawUrl) => {
+    if (!communityClient) return { ok: false, error: 'Community settings are not ready.' };
+    try {
+      const baseUrl = communityClient.setBaseUrl(rawUrl);
+      scheduleSave();
+      return { ok: true, baseUrl };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
+  ipcMain.handle('community:login', async (_event, credentials) => {
+    if (!communityClient) return { ok: false, error: 'Community settings are not ready.' };
+    try {
+      return await communityClient.login(credentials || {});
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
+  ipcMain.handle('community:logout', async () => {
+    if (!communityClient) return { ok: true };
+    try {
+      return await communityClient.logout();
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
+  ipcMain.handle('community:open-site', () => {
+    const baseUrl = communityClient ? communityClient.getBaseUrl() : '';
+    if (!baseUrl) return { ok: false, error: 'Set the Community site address first.' };
+    shell.openExternal(baseUrl);
+    return { ok: true };
+  });
+
   // v1.0.4 profile launcher: list + create + switch. Creation + selection share
   // `activateProfile`, which pauses the outgoing profile and restores this one.
   ipcMain.handle('profile:list', () => ({
@@ -1448,7 +1516,8 @@ function registerIpc() {
   });
 
   ipcMain.handle('monitor:add', (_event, spec) => {
-    if (!store.activeProfileId()) return { ok: false, error: 'Create a profile first.' };
+    const profileId = store.activeProfileId();
+    if (!profileId) return { ok: false, error: 'Create a profile first.' };
     const url = sanitizeUrl(spec && spec.url);
     if (!url) return { ok: false, error: 'Please enter a valid http:// or https:// address.' };
 
@@ -1456,8 +1525,15 @@ function registerIpc() {
     const pageTitle = String((spec && spec.pageTitle) || '').trim().slice(0, 160);
     const selector = String((spec && spec.selector) || '').trim();
     const watchMode = spec && spec.watchMode === 'items' ? 'items' : 'page';
+    const shareWalmart = !!(spec && spec.shareWalmart === true);
     if (watchMode === 'items' && !selector) {
       return { ok: false, error: 'Item mode needs a selector for one item, such as a product card.' };
+    }
+    if (shareWalmart && watchMode !== 'items') {
+      return { ok: false, error: 'Walmart sharing is available only for item monitors.' };
+    }
+    if (shareWalmart && !isWalmartUrl(url)) {
+      return { ok: false, error: 'Walmart sharing requires a walmart.com page.' };
     }
 
     const monitor = store.add({
@@ -1467,6 +1543,7 @@ function registerIpc() {
       url,
       selector: selector,
       watchMode: watchMode,
+      shareWalmart: shareWalmart,
       extraSelectors: sanitizeSelectors(spec && spec.extraSelectors),
       excludeSelectors: sanitizeSelectors(spec && spec.excludeSelectors),
       itemTitleSelector: String((spec && spec.itemTitleSelector) || '').trim().slice(0, 300),
@@ -1484,6 +1561,9 @@ function registerIpc() {
       nextCheckAt: Date.now(),
     });
 
+    if (monitor.shareWalmart && communityClient) {
+      communityClient.enableSource(String(profileId) + ':' + monitor.id);
+    }
     updateTray();
     scheduleBroadcast();
     // When checks run, the first read already supplies the title. Resolve it
@@ -1502,8 +1582,29 @@ function registerIpc() {
 
     const nextMode = next.watchMode !== undefined ? (next.watchMode === 'items' ? 'items' : 'page') : m.watchMode;
     const nextSelector = typeof next.selector === 'string' ? next.selector.trim() : m.selector;
+    const nextUrl = typeof next.url === 'string' ? sanitizeUrl(next.url) : m.url;
+    const previousShareWalmart = m.shareWalmart === true;
+    const profileId = store.activeProfileId();
+
+    // Validate the full state-changing patch before touching the live monitor.
+    // A failed URL or sharing check must not leave a half-applied edit in memory.
+    if (typeof next.url === 'string' && !nextUrl) {
+      return { ok: false, error: 'Please enter a valid http:// or https:// address.' };
+    }
+    if (next.shareWalmart !== undefined && typeof next.shareWalmart !== 'boolean') {
+      return { ok: false, error: 'Walmart sharing must be enabled or disabled.' };
+    }
+    const nextShareWalmart = next.shareWalmart !== undefined
+      ? next.shareWalmart
+      : (next.watchMode !== undefined && nextMode !== 'items' ? false : previousShareWalmart);
     if (nextMode === 'items' && !String(nextSelector || '').trim()) {
       return { ok: false, error: 'Item mode needs a selector for one item, such as a product card.' };
+    }
+    if (nextShareWalmart && nextMode !== 'items') {
+      return { ok: false, error: 'Walmart sharing is available only for item monitors.' };
+    }
+    if (nextShareWalmart && !isWalmartUrl(nextUrl)) {
+      return { ok: false, error: 'Walmart sharing requires a walmart.com page.' };
     }
 
     if (typeof next.name === 'string' && next.name.trim()) {
@@ -1514,13 +1615,10 @@ function registerIpc() {
     if (typeof next.pageTitle === 'string' && next.pageTitle.trim()) {
       m.pageTitle = next.pageTitle.trim().slice(0, 160);
     }
-    if (typeof next.url === 'string') {
-      const url = sanitizeUrl(next.url);
-      if (!url) return { ok: false, error: 'Please enter a valid http:// or https:// address.' };
-      m.url = url;
-    }
+    if (typeof next.url === 'string') m.url = nextUrl;
     if (typeof next.selector === 'string') m.selector = next.selector.trim();
-    if (next.watchMode !== undefined) m.watchMode = next.watchMode === 'items' ? 'items' : 'page';
+    if (next.watchMode !== undefined) m.watchMode = nextMode;
+    m.shareWalmart = nextShareWalmart;
     if (next.extraSelectors !== undefined) m.extraSelectors = sanitizeSelectors(next.extraSelectors);
     if (next.excludeSelectors !== undefined) m.excludeSelectors = sanitizeSelectors(next.excludeSelectors);
     if (typeof next.itemTitleSelector === 'string') m.itemTitleSelector = next.itemTitleSelector.trim().slice(0, 300);
@@ -1539,6 +1637,7 @@ function registerIpc() {
       next.extraSelectors !== undefined ||
       next.excludeSelectors !== undefined ||
       next.watchMode !== undefined ||
+      next.shareWalmart !== undefined ||
       next.itemTitleSelector !== undefined ||
       next.itemPriceSelector !== undefined
     ) {
@@ -1577,11 +1676,26 @@ function registerIpc() {
     scheduleSave();
     updateTray();
     scheduleBroadcast();
+    if (!previousShareWalmart && m.shareWalmart && communityClient) {
+      communityClient.enableSource(String(profileId) + ':' + m.id);
+    }
+    if (previousShareWalmart && !m.shareWalmart && communityClient) {
+      communityClient.unshareSource(String(profileId) + ':' + m.id).catch((error) => {
+        console.error('[community] could not unshare monitor ' + m.id + ':', error.message);
+      });
+    }
     return { ok: true };
   });
 
   ipcMain.handle('monitor:remove', (_event, id) => {
+    const monitor = store.get(id);
+    const profileId = store.activeProfileId();
     const removed = store.remove(id);
+    if (removed && monitor && monitor.shareWalmart && communityClient) {
+      communityClient.unshareSource(String(profileId) + ':' + monitor.id).catch((error) => {
+        console.error('[community] could not unshare removed monitor ' + monitor.id + ':', error.message);
+      });
+    }
     updateTray();
     broadcast();
     return { ok: removed };

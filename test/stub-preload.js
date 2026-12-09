@@ -136,6 +136,8 @@ monitors[2].current.snapshot = fullPageSnapshot;
 monitors[2].versions[0].snapshot = fullPageSnapshot;
 
 const calls = [];
+let communityBaseUrl = '';
+let communityUser = null;
 const listeners = [];
 const windowListeners = [];
 let windowMaximized = false;
@@ -154,6 +156,23 @@ const windowState = () => ({ maximized: windowMaximized });
 
 contextBridge.exposeInMainWorld('api', {
   getState: async () => state,
+  communityGetAccount: async () => ({ ok: true, baseUrl: communityBaseUrl, connected: !!communityUser, user: communityUser }),
+  communitySetBaseUrl: async (value) => {
+    calls.push({ type: 'community-set-base-url', value });
+    communityBaseUrl = String(value || '');
+    return { ok: true, baseUrl: communityBaseUrl };
+  },
+  communityLogin: async (credentials) => {
+    calls.push({ type: 'community-login', credentials });
+    communityUser = { id: 'community-user', username: 'Casey' };
+    return { ok: true, user: communityUser };
+  },
+  communityLogout: async () => {
+    calls.push({ type: 'community-logout' });
+    communityUser = null;
+    return { ok: true };
+  },
+  communityOpenSite: async () => ({ ok: true }),
   // Profile launcher test stand-ins; real wiring lives in src/preload.js.
   profileList: async () => ({ ok: true, profiles: state.profiles, activeProfileId: state.activeProfileId }),
   profileCreate: async (name) => ({ ok: true, activeProfileId: 'new-profile', activeProfileName: name, profiles: [] }),

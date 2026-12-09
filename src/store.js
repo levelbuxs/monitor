@@ -34,6 +34,9 @@ const DEFAULTS = {
   scrollBeforeCapture: true,
   fullPageSnapshot: true,
   autoName: false,
+  // Community publishing is an explicit per-monitor opt-in and remains off
+  // for all existing data until the user checks the Walmart share control.
+  shareWalmart: false,
   rebasedAt: null,
   lastNotifiedAt: null,
   createdAt: 0,
@@ -76,6 +79,8 @@ function repair(monitor) {
   if (typeof m.conditions.pattern !== 'string') m.conditions.pattern = '';
   if (!Number.isFinite(Number(m.conditions.minAddedChars))) m.conditions.minAddedChars = 0;
   if (m.watchMode !== 'items') m.watchMode = 'page';
+  // Never turn on public sharing while repairing old or malformed monitor data.
+  m.shareWalmart = m.watchMode === 'items' && m.shareWalmart === true;
   if (!Array.isArray(m.extraSelectors)) m.extraSelectors = [];
   if (!Array.isArray(m.excludeSelectors)) m.excludeSelectors = [];
   if (typeof m.itemTitleSelector !== 'string') m.itemTitleSelector = '';

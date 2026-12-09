@@ -1,5 +1,5 @@
 // Renders src/renderer/index.html with a stub API in a hidden window and
-// asserts the watchlist rows, picker flow, additions-only diff and page copy.
+// asserts the watchlist rows, picker flow, item additions/price changes/removals and page copy.
 
 const { app, BrowserWindow } = require('electron');
 const path = require('node:path');
@@ -131,13 +131,19 @@ async function run() {
       const row = document.querySelectorAll('.row')[2];
       return {
         lines: Array.from(row.querySelectorAll('.row-preview .item-line')).map((n) => n.textContent.trim()),
+        itemDiff: row.querySelector('.row-preview').classList.contains('is-item-diff'),
         chips: Array.from(row.querySelectorAll('.row-meta .filter-chip')).map((n) => n.textContent),
         excluded: Array.from(row.querySelectorAll('.row-meta .ignore-chip')).map((n) => n.textContent),
         partsChips: row.querySelectorAll('.parts-chip').length,
       };
     })()`
   );
-  assert.deepStrictEqual(itemPreview.lines, ['NEWWidget E — $12'], 'the new item should be listed: ' + JSON.stringify(itemPreview.lines));
+  assert.deepStrictEqual(
+    itemPreview.lines,
+    ['NEWWidget E — $12', 'PRICEWidget A — $45 (was $42)', 'REMOVEDWidget C — $9'],
+    'new, updated, and removed products should all be shown: ' + JSON.stringify(itemPreview.lines)
+  );
+  assert.strictEqual(itemPreview.itemDiff, true, 'the compact item-diff layout should override the text preview line clamp');
   assert.deepStrictEqual(itemPreview.chips, ['items'], 'item mode should be labelled');
   assert.deepStrictEqual(itemPreview.excluded, ['1 excluded'], 'exclusions should be shown');
   assert.strictEqual(itemPreview.partsChips, 0, 'extra parts are ignored in item mode, so no parts chip');
@@ -196,7 +202,7 @@ async function run() {
       const body = form.querySelector('.monitor-body');
       const foot = form.querySelector('.monitor-foot');
       return {
-        fields: ['#f-name', '#f-url', '#f-ignore', '#f-alert-words', '#f-alert-pattern', '#f-alert-min', '#f-notify', '#f-sound', '#f-digits', '#f-settle', '#f-settle-range', '#f-scroll', '#f-full', '#f-interval-value', '#f-interval-unit', '#f-interval-range', '#f-items'].every((s) => !!form.querySelector(s)),
+        fields: ['#f-name', '#f-url', '#f-ignore', '#f-alert-words', '#f-alert-pattern', '#f-alert-min', '#f-notify', '#f-sound', '#f-digits', '#f-settle', '#f-settle-range', '#f-scroll', '#f-full', '#f-interval-value', '#f-interval-unit', '#f-interval-range', '#f-items', '#f-share-walmart'].every((s) => !!form.querySelector(s)),
         merged: !form.querySelector('#f-selector') && !form.querySelector('#f-extra') && !form.querySelector('#f-exclude'),
         pickers: !!form.querySelector('[data-pick-parts]') && !!form.querySelector('[data-pick-exclude]'),
         footerOutsideScroll: !!foot && !foot.closest('.monitor-body'),
@@ -394,6 +400,8 @@ async function run() {
     "(() => { const unit = document.querySelector('#f-interval-unit'); unit.value = 'min'; unit.dispatchEvent(new Event('change', { bubbles: true })); const value = document.querySelector('#f-interval-value'); value.value = '7'; value.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('#f-items').click(); })()"
   );
   assert.strictEqual(await evaluate(win, "document.querySelector('.item-fields').hidden"), false, 'list mode should reveal its item selectors');
+  assert.strictEqual(await evaluate(win, "document.querySelector('#f-share-walmart-row').hidden"), false, 'list mode should reveal the explicit Walmart share choice');
+  await evaluate(win, "document.querySelector('#f-share-walmart').click()");
   await evaluate(
     win,
     "(() => { const settle = document.querySelector('#f-settle'); settle.value = '2'; settle.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('#f-full').click(); })()"
@@ -435,6 +443,7 @@ async function run() {
   assert.strictEqual(previewCall.selector.selector, '#price', 'preview should carry the first watched part');
   assert.deepStrictEqual(previewCall.selector.extraSelectors, ['Stock: .stock'], 'preview should carry labelled extra parts');
   assert.strictEqual(previewCall.selector.watchMode, 'items', 'preview should carry list mode');
+  assert.strictEqual(previewCall.selector.shareWalmart, true, 'preview should include the opted-in Walmart share setting');
   assert.deepStrictEqual(previewCall.selector.excludeSelectors, ['.ad'], 'preview should carry exclusions');
   assert.strictEqual(previewCall.selector.settleMs, 2000, 'preview should carry the typed wait time');
   assert.strictEqual(previewCall.selector.scrollBeforeCapture, true, 'preview should carry the scroll option');
@@ -518,6 +527,7 @@ async function run() {
   assert.strictEqual(addCall.spec.conditions.minAddedChars, 3, 'minimum characters should be sent');
   assert.deepStrictEqual(addCall.spec.ignoreWords, ['2 minutes ago'], 'ignored phrases should be sent');
   assert.strictEqual(addCall.spec.watchMode, 'items', 'list mode should be sent');
+  assert.strictEqual(addCall.spec.shareWalmart, true, 'the explicit Walmart sharing choice should be saved');
   assert.strictEqual(addCall.spec.itemTitleSelector, 'h2', 'item title selector should be sent');
   assert.strictEqual(addCall.spec.itemPriceSelector, '.price', 'item price selector should be sent');
   assert.strictEqual(addCall.spec.settleMs, 2000, 'the typed wait time should be saved');
@@ -737,6 +747,25 @@ async function run() {
     "(() => { const event = new KeyboardEvent('keydown', { key: 'ArrowLeft', cancelable: true, bubbles: true }); document.dispatchEvent(event); return event.defaultPrevented; })()"
   );
   assert.strictEqual(arrowPrevented, false, 'closing history must release the arrow-key shortcut');
+
+  // The Community modal uses a narrow preload API; bearer tokens stay in the main process.
+  await evaluate(win, "document.getElementById('communityBtn').click()");
+  await delay(80);
+  const communityModal = await evaluate(win, `(() => {
+    const modal = document.querySelector('.community-account-modal');
+    return modal ? {
+      title: modal.querySelector('#communityTitle').textContent,
+      siteField: !!modal.querySelector('input[type="url"]'),
+      identifier: !!modal.querySelector('input[autocomplete="username"]'),
+      password: !!modal.querySelector('input[type="password"]'),
+      remember: !!modal.querySelector('.community-remember input[type="checkbox"]'),
+    } : null;
+  })()`);
+  assert.deepStrictEqual(communityModal, {
+    title: 'Driftwatch Community', siteField: true, identifier: true, password: true, remember: true,
+  }, 'the Community modal should expose site, sign-in, and remember-me controls');
+  await evaluate(win, "document.querySelector('.community-account-modal .icon-btn').click()");
+  await delay(300);
 
   // 11. no renderer errors were logged while doing all of that
   assert.deepStrictEqual(problems, [], 'renderer logged errors: ' + problems.join(' | '));

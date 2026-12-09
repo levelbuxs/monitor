@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Optional standalone `community/` Node service with SQLite-backed account registration and login, salted scrypt password hashing, HttpOnly remembered sessions, same-origin/CSRF checks, rate limits, public Walmart product search, contributor stats, public profile pages, and top-10 leaderboard.
+- Per-monitor **Share Walmart products with the Community** opt-in; desktop tokens are stored through Electron `safeStorage` only when **Remember me** is selected, and successful item snapshots are synced asynchronously. Turning sharing off or deleting the monitor unpublishes its feed.
+- Item-monitor previews and alerts distinguish new, price-updated, and removed products, with a compact layout that keeps each change type visible.
+- Server-side product create/update/remove events, public/private controls, stable owner-scoped product synchronization, last-successful-check timestamps, and explicit protection against a deleted listing reappearing on the next scrape. Limits cap each monitor snapshot at 300 items and each account at 500 active listings.
+- Community API tests and desktop community-client tests; deployment steps and host requirements in `community/README.md`.
+- Real-time Community updates through Server-Sent Events: public product and leaderboard changes push immediately, private account changes are delivered only to the owner, and UI refreshes are coalesced while preserving unchanged cards to minimize flicker.
+
+### Security
+
+- Production Community sessions use a `__Host-` Secure cookie and reject unsafe origins or cookie names; CSP and additional browser security headers are applied consistently.
+- Rate-limit public API reads as well as authentication and writes; only trust forwarded client/protocol headers when explicitly enabled, and use validated rightmost proxy values.
+- Bound API body/header sizes and request timeouts, restrict shared Walmart URLs and image hosts, and tighten SQLite plus remembered-token file permissions.
+- Validate persisted desktop tokens, reject unsafe session-file symlinks, and atomically write owner-only token files.
+
+### Fixed
+
+- Validate complete monitor-update patches before changing in-memory state, so a rejected URL cannot leave a partial rename or page-title update.
+
 ## 1.0.4
 
 ### Added

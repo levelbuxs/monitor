@@ -2,6 +2,11 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   getState: () => ipcRenderer.invoke('state:get'),
+  communityGetAccount: () => ipcRenderer.invoke('community:get-account'),
+  communitySetBaseUrl: (url) => ipcRenderer.invoke('community:set-base-url', url),
+  communityLogin: (credentials) => ipcRenderer.invoke('community:login', credentials),
+  communityLogout: () => ipcRenderer.invoke('community:logout'),
+  communityOpenSite: () => ipcRenderer.invoke('community:open-site'),
   // v1.0.4 named profiles: create + switch; only one profile can be active.
   profileList: () => ipcRenderer.invoke('profile:list'),
   profileCreate: (name) => ipcRenderer.invoke('profile:create', name),

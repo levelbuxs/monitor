@@ -315,6 +315,20 @@ app.whenReady().then(async () => {
     assert.ok(saved.current && saved.versions.length === 1, 'renaming must not throw away the baseline');
     step('rename kept the baseline');
 
+    // A rejected multi-field edit must not mutate earlier fields before URL
+    // validation fails; check live IPC state, not only the next disk save.
+    const beforeRejectedUpdate = await win.webContents.executeJavaScript("window.api.getState()");
+    const rejectedCombined = await win.webContents.executeJavaScript(
+      "window.api.updateMonitor('seed', { name: 'Should not stick', pageTitle: 'Partial title', url: 'javascript:alert(1)' })"
+    );
+    assert.strictEqual(rejectedCombined.ok, false, 'an unsupported URL should be rejected');
+    const afterRejectedUpdate = await win.webContents.executeJavaScript("window.api.getState()");
+    const beforeRejectedMonitor = beforeRejectedUpdate.monitors.find((m) => m.id === 'seed');
+    const afterRejectedMonitor = afterRejectedUpdate.monitors.find((m) => m.id === 'seed');
+    assert.strictEqual(afterRejectedMonitor.name, beforeRejectedMonitor.name, 'rejected edits must not partially rename a monitor');
+    assert.strictEqual(afterRejectedMonitor.pageTitle, beforeRejectedMonitor.pageTitle, 'rejected edits must not partially update the page title');
+    step('rejected monitor updates are atomic');
+
     // ...but changing what is watched starts from a clean baseline, so the first
     // check after editing cannot look like a change.
     await win.webContents.executeJavaScript("window.api.updateMonitor('seed', { selector: '.price' })");
@@ -343,6 +357,18 @@ app.whenReady().then(async () => {
     assert.strictEqual(unchanged.watchMode, 'page', 'the rejected edit must not change the saved monitor');
     assert.strictEqual(unchanged.selector, '.price', 'the rejected edit must not change the selector');
     step('item mode without a selector rejected');
+
+    const invalidWalmartShare = await win.webContents.executeJavaScript(
+      'window.api.addMonitor(' + JSON.stringify({
+        name: 'Invalid Walmart share',
+        url: pageUrl,
+        watchMode: 'items',
+        selector: '.card',
+        shareWalmart: true,
+      }) + ')'
+    );
+    assert.strictEqual(invalidWalmartShare.ok, false, 'a local or non-Walmart page must not be published as a Walmart listing');
+    step('Walmart sharing validates the monitored site');
 
     // The real preview IPC path understands labelled parts and item mode (the
     // renderer test only reaches the stub preload).
