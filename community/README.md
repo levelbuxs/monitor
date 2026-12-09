@@ -19,7 +19,7 @@ npm test
 npm start
 ```
 
-Open `http://localhost:4173`. The first visitor can create an account. The SQLite file is created under `community/data/community.sqlite` by default. Set `DATA_DIR` to keep that file outside the source tree.
+Open `http://localhost:4173`. The first visitor can create an account. The SQLite file is created under `community/data/community.sqlite` by default. Set `DATA_DIR` to keep that file outside the source tree. The test suite includes API/security coverage and a JSDOM website-flow smoke test against a real local server; it does not replace real-browser layout, accessibility, or cross-browser checks.
 
 ## Hosting
 

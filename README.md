@@ -23,7 +23,7 @@ The portable build is written to `dist/Driftwatch-<version>-portable.exe`. It ru
 npm run verify
 ```
 
-`verify` runs the unit suite plus the Electron smoke, renderer, tray, monitor, picker, history, capture, and image-cache checks. Individual checks are listed under `scripts` in `package.json`. The separate Community service has its own test command, `npm test --prefix community`; those API tests are not included in the desktop `verify` script.
+`verify` runs the desktop unit suite, the Community website/API suite, and the Electron smoke, renderer, tray, monitor, picker, history, capture, and image-cache checks. Individual checks are listed under `scripts` in `package.json`. Run the Community suite alone with `npm run test:community` (equivalent to `npm test --prefix community`).
 
 ## History and data
 

@@ -8,7 +8,7 @@
 - Per-monitor **Share Walmart products with the Community** opt-in; desktop tokens are stored through Electron `safeStorage` only when **Remember me** is selected, and successful item snapshots are synced asynchronously. Turning sharing off or deleting the monitor unpublishes its feed.
 - Item-monitor previews and alerts distinguish new, price-updated, and removed products, with a compact layout that keeps each change type visible.
 - Server-side product create/update/remove events, public/private controls, stable owner-scoped product synchronization, last-successful-check timestamps, and explicit protection against a deleted listing reappearing on the next scrape. Limits cap each monitor snapshot at 300 items and each account at 500 active listings.
-- Community API tests and desktop community-client tests; deployment steps and host requirements in `community/README.md`.
+- Community API/security tests, a JSDOM website-flow smoke test against the live local service, and desktop community-client tests; root `npm run verify` now includes the Community suite, with deployment steps in `community/README.md`.
 - Real-time Community updates through Server-Sent Events: public product and leaderboard changes push immediately, private account changes are delivered only to the owner, and UI refreshes are coalesced while preserving unchanged cards to minimize flicker.
 
 ### Security

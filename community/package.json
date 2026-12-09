@@ -12,5 +12,8 @@
   },
   "dependencies": {
     "better-sqlite3": "13.2.0"
+  },
+  "devDependencies": {
+    "jsdom": "^31.0.1"
   }
 }

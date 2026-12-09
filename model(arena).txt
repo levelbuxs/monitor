@@ -76,10 +76,13 @@ WORK CONTRIBUTED ON THIS BRANCH
      limits, proxy-header validation, restrictive SQLite permissions, and
      Walmart URL/image-host restrictions.
    - Added Community API/config/database/security/realtime tests and desktop
-     Community-client/regression tests.
+     Community-client/regression tests. Added a JSDOM website-flow smoke test
+     that runs the actual page script against a live local Community server.
+   - Added the root npm run test:community command and included it in npm run
+     verify so hosted-site tests are part of the combined verification path.
    - Updated README.md, CHANGELOG.md, and community/README.md with product,
-     hosting, security, and live-update guidance. README.md now links to this
-     handoff and distinguishes desktop verification from Community tests.
+     hosting, security, and live-update guidance. README.md links to this
+     handoff and documents standalone plus combined verification commands.
 
 KEY FILE MAP
 ------------
@@ -92,7 +95,8 @@ KEY FILE MAP
 - community/server/products.js: product validation, sync, CRUD, stats, profiles,
   and leaderboard calculations.
 - community/server/realtime.js: SSE hub and session-scoped stream lifecycle.
-- community/test/: Community API and unit regression coverage.
+- community/test/: Community API/security/unit coverage and browser-smoke.test.js,
+  which runs the real frontend script in JSDOM against the local HTTP server.
 - src/community-client.js: desktop-side Community API client and token handling.
 - src/main.js, src/preload.js, src/store.js, src/renderer/: desktop IPC,
   persistence, settings, sharing control, and item-change UI.
@@ -100,18 +104,21 @@ KEY FILE MAP
 
 VERIFICATION RECORDED
 ---------------------
-- Latest Community test run: npm test --prefix community — 22/22 passed.
+- Latest Community test run: npm run test:community — 23/23 passed, including a
+  JSDOM UI workflow that registers an account, publishes/edits/unshares/deletes
+  a product, and confirms live updates in a separate visitor window.
+- Targeted desktop Community-client, changes, and store tests passed again after
+  the handoff/testing updates.
 - JavaScript syntax checks and git diff --check passed for the realtime work.
 - npm audit --prefix community --audit-level=low reported 0 known vulnerabilities
   at the time of the last check. This is not a security audit of the application.
 - Runtime smoke checks on the local preview returned HTTP 200 for / and
   /api/health, produced SSE ready/resync frames, and rejected a mismatched
   cross-origin event request with HTTP 403.
-- Targeted desktop tests for community-client, changes, and store passed in an
-  earlier verification run.
-- The full Electron-dependent root suite was not verified in this environment:
-  prior attempts could not load the electron module. The Community suite is
-  separate from the root desktop verify script.
+- The full Electron-dependent root verify was not run in this environment;
+  prior attempts to run the desktop suite could not load the electron module.
+  The Community suite is now included in root `npm run verify` for environments
+  where the Electron dependency is available.
 - No production hosting provider/domain has been configured or deployed.
 
 KNOWN LIMITATIONS AND UNCONFIRMED PRODUCT DECISIONS
@@ -126,27 +133,25 @@ KNOWN LIMITATIONS AND UNCONFIRMED PRODUCT DECISIONS
   decide the account-recovery and abuse controls before a broad public launch.
 - Realtime fan-out and rate limiting are per process. Keep a single instance for
   the initial deployment unless shared infrastructure is intentionally added.
-- Community API tests exist, but browser-based end-to-end and accessibility/
-  visual verification of the website still need to be added/run.
+- A JSDOM UI-flow smoke test now exercises the real app script and HTTP service,
+  but it does not render layout like Chromium. Real-browser visual, responsive,
+  accessibility, and cross-browser checks still need to be run.
 - Public search uses contains-style matching. If the catalog becomes large,
   measure query plans and consider full-text search rather than optimizing early.
 
 RECOMMENDED NEXT STEPS
 ----------------------
-1. Add a browser-level smoke suite for registration/sign-in, product publish and
-   unshare/delete, desktop sync, live updates across two sessions, reconnect,
-   and logout/session expiry.
-2. Make a combined verification command that runs both the Community suite and
-   the desktop suite when Electron is available.
-3. Refactor community/public/app.js incrementally into browser-native modules:
+1. Refactor community/public/app.js incrementally into browser-native modules:
    shared API/state utilities, auth/session, realtime, catalog, account/product
-   management, profile, and leaderboard. Preserve behavior and test after each
-   extraction; avoid a framework rewrite unless needed.
-4. Only then do the visual/accessibility/responsive browser audit and resolve
-   issues it finds.
-5. Confirm hosting, marketplace, account/profile relationship, and publishing
+   management, profile, and leaderboard. Use the JSDOM workflow test as a
+   regression guard; keep changes behavior-preserving.
+2. Add/run a real Chromium/browser automation path when a browser runtime is
+   available, then do visual, responsive, keyboard, and accessibility checks.
+3. Keep the combined root `npm run verify` green in an environment with Electron;
+   it now invokes the Community suite via `npm run test:community`.
+4. Confirm hosting, marketplace, account/profile relationship, and publishing
    choices before adding features that depend on them.
-6. For public launch, plan email verification/recovery, privacy/terms, abuse
+5. For public launch, plan email verification/recovery, privacy/terms, abuse
    handling, persistent backups with a restore drill, HTTPS/proxy configuration,
    and operational monitoring.
 
