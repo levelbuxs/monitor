@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.4
+
+### Added
+
+- **Named profiles.** Separate monitor workspaces with their own pages, per-monitor state, history, and schedules. Create + switch profiles from a simple launcher; only one profile can be active at a time. Profiles button + currently active profile in title; Back returns to the profile you were working on and is disabled on first run. Shared app-wide settings remain shared.
+- **Profile launcher.** Shown at startup + reopenable in-app. Type a new name + **Create**, or pick an existing profile + **Start**. Typing an existing profile name selects it; matching is trimmed + case-insensitive; names are unique + bounded; invalid names are rejected. No separate create box. First run starts empty.
+- **Profile switching.** Leaving a profile pauses it where it was. Per-monitor paused state, page-copy history, check counts, last/next scheduling, inactive scheduling, monitor data + per-profile `nextCheckAt` progress are preserved. Inactive profiles do not check, render, schedule, prune-check, or broadcast monitor work. Scheduling time for inactive profiles is frozen; returning preserves remaining time and does not catch up time spent elsewhere. Checks in the outgoing profile are cancelled + hidden readers torn down; no cancelled check becomes an error or notification. Checks cancelled at switch time restart with a fresh full interval on return. Other checks are not cancelled.
+- **Experimental placeholder.** Disabled **Run multiple profiles at once** under **Experimental**; explicitly unavailable. Runtime + persistence enforce one active profile. No simultaneous profiles.
+- **v1.0.4 profile storage.** `monitors.json` moves from a flat monitor list to named profiles + `activeProfileId`. Legacy v1.0.3 monitors migrate losslessly into an active **Default** profile; shared settings + per-monitor data survive; original legacy source is copied to `monitors.json.pre-profiles-v1.0.4` when possible; `monitors.json.bak` protection remains. Empty fresh installs start profile-less. `.corrupt-*` recovery + atomic saves remain.
+- **Profile checkpoint.** v1.0.4 version + changelog + version checkpoint metadata for tag `v1.0.4`, portable `Driftwatch-v1.0.4-portable.exe`, source `Driftwatch-v1.0.4-source.zip`; pushed when authorized.
+
+### Changed
+
+- **Scheduler scope.** `tick()` reads only active-profile monitors; checks cannot start while no profile is active. Per-domain + concurrency accounting is released on cancellation + errors; in-flight checks are tracked per run + profile; a cancelled check cannot mutate state after a profile switch.
+- **Renderer state.** Broadcasts contain active-profile light monitors + profile summaries; inactive monitors aren't serialized; renderer row cache removes inactive rows; history remains lazy. Profile name + monitor ids are preserved across switches.
+- **Retention.** Pruning covers every profile, including inactive profiles, while preserving `current`; history retention setting stays shared. Returning to a profile cannot reveal expired versions.
+- **Uncommitted v1.0.3 fixes included in v1.0.4 checkpoint.** Webhook toggle payload preserves `webhooks.enabled` + endpoints; notification toggles use `sound` / `taskbar` / `openPage`.
+
+### Optimized (measured + regression-tested)
+
+- **No-op saves.** `Store.save()` returns early when serialized profiles + shared settings are unchanged + primary exists; avoids rewriting `monitors.json` + refreshing `.bak`. Benchmark numbers are reported with verification; no speedup is claimed for changed saves.
+- **Broadcast coalescing + diffing.** Existing 100ms coalescing retained; broadcasts skip IPC + renderer renders when all meaningful fields are unchanged; `now` is not a broadcast trigger. Existing renderer keyed reconciliation + signatures retained; renderer receives small `lightMonitor` payloads; full snapshot/HTML + history hydrate only when needed. Full-page snapshot skipping + known-hash optimization retained.
+- **Scheduler efficiency.** Only active profiles are scanned + checked; inactive profiles incur no checks / scheduling / rendering / broadcasts / image / history work; checks continue to use concurrent checking + existing snapshot optimization; history pruning no longer limited to active profile.
+- **Save coalescing.** Existing 400ms coalesced saves + atomic tmp+rename + `.bak` + flush-on-quit retained. Cancellation + switching share a scheduled save; no profile-specific save storms.
+- **Profile rendering.** Profile picker preserves typing + focus during routine updates; renderer updates only changed monitor rows; profiles / title update only when values differ.
+- **Safe verification.** `npm test`, renderer + app + profile + picker + history + capture + image + smoke checks, full `npm run verify`, portable `npm run dist`, checkpoint artifacts + tests. No test coverage was skipped or weakened; profile storage test updates read active profile while retaining legacy flat-format fallbacks in tests. Other app-wide optimizations not proven safe + measured were not included.
+
 ## 1.0.3
 
 ### Added

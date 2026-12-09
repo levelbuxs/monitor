@@ -108,7 +108,11 @@ function step(name) {
 }
 
 function readMonitor() {
-  return JSON.parse(fs.readFileSync(dataFile, 'utf8')).monitors.find((m) => m.id === 'snap');
+  const parsed = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+  if (Array.isArray(parsed.monitors)) return parsed.monitors.find((m) => m.id === 'snap');
+  const profiles = Array.isArray(parsed.profiles) ? parsed.profiles : [];
+  const active = profiles.find((profile) => profile.id === parsed.activeProfileId) || profiles[0];
+  return active && Array.isArray(active.monitors) ? active.monitors.find((m) => m.id === 'snap') : null;
 }
 
 async function waitFor(fn, timeoutMs, label) {

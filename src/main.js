@@ -26,6 +26,13 @@ const pagePool = require('./page-pool');
 const concurrentChecker = require('./concurrent-checker');
 const notificationCenter = require('./notification-center');
 const monetization = require('./monetization-stub'); // all commented out, no runtime effect
+// v1.0.4 named profiles: pure scheduling helpers + shared validation.
+const {
+  normalizeProfileName,
+  validateProfileName,
+  pauseProfileSchedule,
+  resumeProfileSchedule,
+} = require('./profiles.js');
 
 const MIN_INTERVAL = 10;
 const MAX_INTERVAL = 30 * 24 * 60 * 60;
@@ -47,9 +54,11 @@ let store = null;
 let ticker = null;
 let isQuitting = false;
 let trayHintShown = false;
-const inFlight = new Set();
+const inFlight = new Set(); // monitor ids currently checking in the active profile
+const inFlightRuns = new Map(); // monitor id -> { profileId, monitorId, url, token }
 let saveTimer = null;
 let broadcastTimer = null;
+let lastBroadcastSignature = '';
 const startHidden = process.argv.includes('--hidden');
 
 app.setAppUserModelId('com.levelbuxs.driftwatch');
@@ -353,7 +362,7 @@ function quitApp() {
 }
 
 function isPausedAll() {
-  return !!store.getSetting('pausedAll', false);
+  return !!store && !!store.getSetting('pausedAll', false);
 }
 
 function historyDays() {
@@ -365,7 +374,11 @@ function historyDays() {
 function pruneAllMonitors(days) {
   if (!store) return;
   const limit = days === undefined ? historyDays() : days;
-  store.all().forEach((monitor) => pruneVersions(monitor, limit));
+  // Retention applies to inactive profiles too; switching back must not reveal
+  // history that should already have aged out. `current` is never removed.
+  for (const profile of store.allProfiles()) {
+    for (const monitor of profile.monitors || []) pruneVersions(monitor, limit);
+  }
 }
 
 function autostartEnabled() {
@@ -563,18 +576,36 @@ function lightMonitor(monitor) {
 }
 
 function publicState() {
+  const activeProfileId = store ? store.activeProfileId() : null;
   return {
-    monitors: store.all().map(lightMonitor),
+    monitors: store ? store.all().map(lightMonitor) : [],
     checking: Array.from(inFlight),
     pausedAll: isPausedAll(),
     historyDays: historyDays(),
+    profiles: store ? store.listProfiles() : [],
+    activeProfileId,
+    activeProfileName: store ? store.activeProfileName() : '',
+    // Explicitly communicate the v1.0.4 one-active-profile invariant; the
+    // disabled Experimental UI does not imply runtime multi-profile support.
+    multipleProfilesAtOnce: false,
+    experimental: { runMultipleProfilesAtOnce: false, available: false },
     now: Date.now(),
   };
 }
 
 function broadcast() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send('state:update', publicState());
+  const payload = publicState();
+  // `now` changes every millisecond but no renderer output depends on it; the
+  // one-second DOM timer refreshes relative/next times. Skip IPC + rendering
+  // when every meaningful field is unchanged. Full page copies are already
+  // stripped by lightMonitor, so this JSON check remains inexpensive.
+  const signaturePayload = Object.assign({}, payload);
+  delete signaturePayload.now;
+  const signature = JSON.stringify(signaturePayload);
+  if (signature === lastBroadcastSignature) return;
+  lastBroadcastSignature = signature;
+  mainWindow.webContents.send('state:update', payload);
 }
 
 function sanitizeUrl(raw) {
@@ -687,12 +718,110 @@ function nameMonitorFromTitle(monitor) {
     });
 }
 
+// Create a per-check cancellation token. Profile switching calls cancel(); it
+// first lets `loadAndExtract` settle, then destroys that check's hidden reader.
+// A cancelled result never reaches monitor mutation, notification, or check-log
+// code. The `cancelled` flag also guards a result that raced with cancellation.
+function createCheckCancellation() {
+  return {
+    cancelled: false,
+    onCancel: null,
+    cancel() {
+      if (this.cancelled) return;
+      this.cancelled = true;
+      const onCancel = this.onCancel;
+      if (typeof onCancel === 'function') onCancel();
+    },
+  };
+}
+
+// Cancel only checks belonging to `profileId`, returning their monitor ids so
+// the profile scheduling logic can apply the fresh-interval-on-return rule.
+function cancelInFlightChecksForProfile(profileId) {
+  const cancelledMonitorIds = [];
+  for (const run of inFlightRuns.values()) {
+    if (run.profileId !== profileId) continue;
+    cancelledMonitorIds.push(run.monitorId);
+    run.token.cancel();
+  }
+  return cancelledMonitorIds;
+}
+
+function profileResult() {
+  return {
+    ok: true,
+    activeProfileId: store.activeProfileId(),
+    activeProfileName: store.activeProfileName(),
+    profiles: store.listProfiles(),
+  };
+}
+
+// Switch profiles without resetting anything. The outgoing profile is paused
+// where it was; the incoming profile's inactive schedule clocks are restored.
+function activateProfile(rawProfileId) {
+  if (!store) return { ok: false, error: 'Store is not ready.' };
+  const targetId = String(rawProfileId || '');
+  const target = store.getProfile(targetId);
+  if (!target) return { ok: false, error: 'That profile no longer exists.' };
+
+  const currentId = store.activeProfileId();
+  if (currentId === targetId) return profileResult();
+
+  const switchAt = Date.now();
+  let cancelledMonitorIds = [];
+  if (currentId) {
+    const current = store.getProfile(currentId);
+    // Cancel checks only in the profile being left; checks cannot belong to an
+    // inactive profile. `cancelInFlightChecksForProfile` releases their slots
+    // asynchronously in checkMonitor's finally blocks.
+    cancelledMonitorIds = cancelInFlightChecksForProfile(currentId);
+    if (current) pauseProfileSchedule(current, switchAt, cancelledMonitorIds);
+  }
+
+  store.setActiveProfile(targetId);
+  // Real elapsed time cannot shift schedules; inactive time is frozen. Use a
+  // fresh return timestamp after cancellation, not caller-supplied pause time.
+  resumeProfileSchedule(target, Date.now());
+  scheduleSave();
+  updateTray();
+  scheduleBroadcast();
+  return profileResult();
+}
+
+function createProfileAndSwitch(rawName) {
+  if (!store) return { ok: false, error: 'Store is not ready.' };
+  const name = normalizeProfileName(rawName);
+  const verdict = validateProfileName(
+    name,
+    store.allProfiles().map((p) => ({ id: p.id, name: p.name }))
+  );
+  if (!verdict.ok) return { ok: false, error: verdict.error };
+
+  let created;
+  try {
+    created = store.createProfile(verdict.name);
+  } catch (err) {
+    return { ok: false, error: err && err.message ? String(err.message) : 'Could not create profile.' };
+  }
+  return activateProfile(created.id);
+}
+
 async function checkMonitor(id) {
   const m = store.get(id);
   if (!m || m.paused || inFlight.has(id)) return;
   if (isPausedAll()) return;
 
+  // A check always belongs to the profile that was active when it started.
+  // Switching profiles cancels it before another profile can run.
+  const profileId = store.activeProfileId();
+  const run = {
+    profileId,
+    monitorId: id,
+    url: String(m.url || ''),
+    token: createCheckCancellation(),
+  };
   inFlight.add(id);
+  inFlightRuns.set(id, run);
   scheduleBroadcast();
   let recorded = false;
 
@@ -719,7 +848,11 @@ async function checkMonitor(id) {
         ignoreWords: Array.isArray(monitor.ignoreWords) ? monitor.ignoreWords : [],
       },
     });
-    const result = await concurrentChecker.checkWithPool(id, monitor.url, spec, null);
+    const result = await concurrentChecker.checkWithPool(id, monitor.url, spec, null, run.token);
+
+    // Cancellation wins over any success/error result that raced with it. In
+    // particular, do not turn a profile switch into a check error or notification.
+    if (run.token.cancelled || result.cancelled) return;
 
     const current = store.get(id);
     if (!current) return;
@@ -957,6 +1090,8 @@ async function checkMonitor(id) {
     updateTray();
     scheduleBroadcast();
   } catch (err) {
+    // Profile switches reject/cancel reads; they are not check failures.
+    if (run.token.cancelled || (err && err.cancelled)) return;
     const monitor = store.get(id);
     const message = err && err.message ? String(err.message) : String(err || 'Unknown error');
     console.error('Could not check monitor ' + id + ':', err);
@@ -1002,11 +1137,26 @@ async function checkMonitor(id) {
     }
     scheduleBroadcast();
   } finally {
-    inFlight.delete(id);
+    // Only the check that still owns a slot may release it. An older cancelled
+    // async `finally` must not delete a newer check's inFlight entries.
+    const ownsInFlight = inFlightRuns.get(id) === run;
+    if (ownsInFlight) {
+      inFlight.delete(id);
+      inFlightRuns.delete(id);
+    }
+    // Always release per-domain accounting + in-flight slots, including cancel,
+    // error, profile-switch, and missing-monitor paths. No monitor can get stuck.
+    domainLimit.recordEnd(run.url);
+    if (run.token.cancelled || !ownsInFlight) {
+      scheduleBroadcast();
+      return;
+    }
+
+    // Cancellation checks above guarantee we are still in run.profileId when
+    // normal results are applied; `store.get` reads that profile's monitor.
     const monitor = store.get(id);
     if (monitor) {
       const now = Date.now();
-      domainLimit.recordEnd(monitor.url);
       if (monitor.paused) monitor.nextCheckAt = null;
       else if (!monitor.nextCheckAt || monitor.nextCheckAt <= now) {
         monitor.nextCheckAt = now + monitor.intervalSec * 1000;
@@ -1270,6 +1420,16 @@ function openPicker(rawUrl, options) {
 function registerIpc() {
   ipcMain.handle('state:get', () => publicState());
 
+  // v1.0.4 profile launcher: list + create + switch. Creation + selection share
+  // `activateProfile`, which pauses the outgoing profile and restores this one.
+  ipcMain.handle('profile:list', () => ({
+    ok: true,
+    profiles: store ? store.listProfiles() : [],
+    activeProfileId: store ? store.activeProfileId() : null,
+  }));
+  ipcMain.handle('profile:create', (_event, name) => createProfileAndSwitch(name));
+  ipcMain.handle('profile:switch', (_event, id) => activateProfile(String(id || '')));
+
   ipcMain.handle('window:state', () => windowStatePayload());
   ipcMain.handle('window:minimize', () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
@@ -1288,6 +1448,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('monitor:add', (_event, spec) => {
+    if (!store.activeProfileId()) return { ok: false, error: 'Create a profile first.' };
     const url = sanitizeUrl(spec && spec.url);
     if (!url) return { ok: false, error: 'Please enter a valid http:// or https:// address.' };
 

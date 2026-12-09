@@ -9,6 +9,8 @@ const els = {
   empty: document.getElementById('empty'),
   summary: document.getElementById('summary'),
   addBtn: document.getElementById('addBtn'),
+  profilesBtn: document.getElementById('profilesBtn'),
+  profilePickerRoot: document.getElementById('profilePickerRoot'),
   modalRoot: document.getElementById('modalRoot'),
   banner: document.getElementById('pausedBanner'),
   resumeAll: document.getElementById('resumeAllBtn'),
@@ -17,9 +19,17 @@ const els = {
   winClose: document.getElementById('winClose'),
 };
 
-let state = { monitors: [], checking: [], historyDays: 7, modules: {} };
+let state = { monitors: [], checking: [], historyDays: 7, modules: {}, profiles: [], activeProfileId: null, activeProfileName: '' };
 let activeOverlay = null;
 let historyRefresh = null;
+
+// v1.0.4 profile launcher. The picker starts open; Back is enabled only when a
+// profile was already active, and returning from it changes nothing.
+let profilePickerOpen = true;
+let profileDraftName = '';
+let selectedProfileId = null;
+let profileError = '';
+let profileBusy = false;
 
 const HISTORY_DAYS = [7, 14, 30];
 
@@ -411,7 +421,20 @@ async function loadModuleSettings() {
 async function toggleModule(name, enabled) {
   try {
     const current = (state.modules && state.modules[name]) || {};
-    const result = await bridge.moduleSetSettings(name, Object.assign({}, current.settings, { enabled }));
+    // Most modules store `{ enabled, ... }`. Webhook alerts store
+    // `{ webhooks: { enabled, endpoints } }`, so merge `enabled` inside
+    // `webhooks` instead of at the top level; otherwise the toggle can't
+    // switch webhooks on/off and existing endpoints would be preserved.
+    let payload;
+    if (name === 'webhook') {
+      const currentWebhooks = (current.settings && current.settings.webhooks) || {};
+      payload = Object.assign({}, current.settings, {
+        webhooks: Object.assign({}, currentWebhooks, { enabled }),
+      });
+    } else {
+      payload = Object.assign({}, current.settings, { enabled });
+    }
+    const result = await bridge.moduleSetSettings(name, payload);
     if (result && result.ok) {
       state.modules = state.modules || {};
       state.modules[name] = { enabled: result.enabled, settings: result.settings };
@@ -534,8 +557,257 @@ function reconcileRows(monitors) {
   });
 }
 
+/* ---------------------------------------------------------------- profiles */
+
+function profileList() {
+  return Array.isArray(state.profiles) ? state.profiles : [];
+}
+
+function findProfileByName(name) {
+  const wanted = String(name || '').trim().toLowerCase();
+  if (!wanted) return null;
+  return profileList().find((profile) => String(profile.name || '').trim().toLowerCase() === wanted) || null;
+}
+
+function findProfileById(id) {
+  return profileList().find((profile) => profile.id === id) || null;
+}
+
+function pickerTargetProfile() {
+  const name = String(profileDraftName || '').trim();
+  if (name) return findProfileByName(name);
+  return findProfileById(selectedProfileId);
+}
+
+function pickerPrimaryLabel() {
+  return pickerTargetProfile() ? 'Start' : 'Create';
+}
+
+function renderProfilePicker() {
+  const root = els.profilePickerRoot;
+  if (!root) return;
+
+  // Capture focus + cursor because routine checks re-render while the picker is
+  // open; typing a new profile name must not be interrupted by a state update.
+  const active = document.activeElement;
+  const restoreInputFocus = !!active && active.id === 'profileNameInput';
+  const selectionStart = restoreInputFocus ? active.selectionStart : null;
+  const selectionEnd = restoreInputFocus ? active.selectionEnd : null;
+
+  root.hidden = !profilePickerOpen;
+  root.innerHTML = '';
+  if (!profilePickerOpen) return;
+
+  const overlay = el('div', 'profile-picker-overlay');
+  const panel = el('section', 'profile-picker-panel');
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-modal', 'true');
+  panel.setAttribute('aria-labelledby', 'profilePickerTitle');
+
+  const heading = el('h2', null, 'Choose profile');
+  heading.id = 'profilePickerTitle';
+  panel.append(heading, el('p', 'profile-picker-subtitle', 'Create a named workspace or switch to an existing profile. Only one profile runs at a time.'));
+
+  const form = el('form', 'profile-picker-form');
+  form.noValidate = true;
+
+  const nameLabel = el('label', 'profile-name-label', 'Profile name');
+  nameLabel.htmlFor = 'profileNameInput';
+  const nameInput = document.createElement('input');
+  nameInput.id = 'profileNameInput';
+  nameInput.type = 'text';
+  nameInput.value = profileDraftName;
+  nameInput.placeholder = 'e.g. Walmart';
+  nameInput.maxLength = 80;
+  nameInput.autocomplete = 'off';
+  nameInput.addEventListener('input', () => {
+    profileDraftName = nameInput.value;
+    profileError = '';
+    const primary = document.getElementById('profilePrimary');
+    if (primary) primary.textContent = pickerPrimaryLabel();
+    const errorNode = document.getElementById('profilePickerError');
+    if (errorNode) errorNode.textContent = '';
+  });
+  nameInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && state.activeProfileId) {
+      event.preventDefault();
+      closeProfilePicker();
+    }
+  });
+
+  form.append(nameLabel, nameInput);
+
+  const profiles = profileList();
+  const list = el('div', 'profile-list');
+  list.setAttribute('role', 'radiogroup');
+  list.setAttribute('aria-label', 'Existing profiles');
+  if (profiles.length === 0) {
+    list.append(el('p', 'profile-list-empty', 'No profiles yet. Type a name to create your first.'));
+  } else {
+    profiles.forEach((profile) => {
+      const row = el('label', 'profile-option' + (profile.active ? ' is-active-profile' : ''));
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'driftwatch-profile';
+      radio.value = profile.id;
+      radio.checked = selectedProfileId === profile.id && !String(profileDraftName || '').trim();
+      radio.addEventListener('change', () => {
+        selectedProfileId = profile.id;
+        profileDraftName = '';
+        nameInput.value = '';
+        profileError = '';
+        renderProfilePicker();
+      });
+      const text = el('span', 'profile-option-text');
+      text.append(el('strong', null, profile.name || 'Profile'));
+      const count = Number(profile.monitorCount) || 0;
+      text.append(el('span', 'profile-option-meta', (count === 1 ? '1 monitor' : count + ' monitors') + (profile.active ? ' · currently active' : '')));
+      row.append(radio, text);
+      list.append(row);
+    });
+  }
+  form.append(list);
+
+  const error = el('p', 'profile-picker-error', profileError);
+  error.id = 'profilePickerError';
+  error.setAttribute('role', 'alert');
+  form.append(error);
+
+  const actions = el('div', 'profile-picker-actions');
+  const back = el('button', 'btn btn-ghost', 'Back');
+  back.type = 'button';
+  back.disabled = !state.activeProfileId || profileBusy;
+  back.title = state.activeProfileId ? 'Return to your currently active profile' : 'Create or open a profile first';
+  back.addEventListener('click', closeProfilePicker);
+
+  const primary = el('button', 'btn btn-primary', pickerPrimaryLabel());
+  primary.id = 'profilePrimary';
+  primary.type = 'submit';
+  primary.disabled = profileBusy;
+  actions.append(back, primary);
+  form.append(actions);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    submitProfilePicker();
+  });
+
+  panel.append(form);
+  overlay.append(panel);
+  root.append(overlay);
+
+  if (restoreInputFocus) {
+    nameInput.focus();
+    if (selectionStart !== null && selectionEnd !== null) nameInput.setSelectionRange(selectionStart, selectionEnd);
+  }
+}
+
+async function submitProfilePicker() {
+  if (profileBusy) return;
+  const name = String(profileDraftName || '').trim();
+  const matching = findProfileByName(name);
+  const selected = findProfileById(selectedProfileId);
+
+  if (name && name.length > 80) {
+    profileError = 'Profile name must be 80 characters or fewer.';
+    renderProfilePicker();
+    return;
+  }
+
+  let request;
+  if (matching) request = { type: 'switch', id: matching.id };
+  else if (name) request = { type: 'create', name };
+  else if (selected) request = { type: 'switch', id: selected.id };
+  else request = null;
+
+  if (!request) {
+    profileError = 'Type a profile name or choose an existing profile.';
+    renderProfilePicker();
+    return;
+  }
+  if (typeof bridge.profileCreate !== 'function' || typeof bridge.profileSwitch !== 'function') {
+    profileError = 'Profiles are not available in this window.';
+    renderProfilePicker();
+    return;
+  }
+
+  profileBusy = true;
+  profileError = '';
+  renderProfilePicker();
+  let result;
+  try {
+    result = request.type === 'create'
+      ? await bridge.profileCreate(request.name)
+      : await bridge.profileSwitch(request.id);
+  } catch (err) {
+    result = { ok: false, error: err && err.message ? String(err.message) : String(err || 'Could not open profile.') };
+  }
+  profileBusy = false;
+
+  if (result && result.ok) {
+    profilePickerOpen = false;
+    profileDraftName = '';
+    selectedProfileId = state.activeProfileId || null;
+    profileError = '';
+  } else {
+    profileError = (result && result.error) || 'Could not open profile.';
+  }
+  renderNow();
+}
+
+function openProfilePicker() {
+  profilePickerOpen = true;
+  profileDraftName = '';
+  profileError = '';
+  profileBusy = false;
+  selectedProfileId = state.activeProfileId || null;
+  renderNow();
+  const input = document.getElementById('profileNameInput');
+  if (input) input.focus();
+}
+
+function closeProfilePicker() {
+  if (!state.activeProfileId || profileBusy) return;
+  profilePickerOpen = false;
+  profileDraftName = '';
+  profileError = '';
+  renderNow();
+}
+
+function renderExperimentalProfiles() {
+  // Explicitly reserve, but disable, multi-profile operation. No setting value
+  // or scheduler path can turn this on in v1.0.4; only one profile is active.
+  const wrap = el('div', 'experimental-settings');
+  wrap.append(el('h4', null, 'Experimental'));
+
+  const row = el('div', 'future-method experimental-option');
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.disabled = true;
+  checkbox.checked = false;
+  checkbox.setAttribute('aria-disabled', 'true');
+
+  const info = el('div', 'future-info');
+  info.append(el('span', 'future-label', 'Run multiple profiles at once'));
+  info.append(el('span', 'future-desc', 'Unavailable — only one profile can be active at a time.'));
+  const badge = el('span', 'future-badge', 'unavailable');
+  row.append(checkbox, info, badge);
+  wrap.append(row);
+  return wrap;
+}
+
 function render() {
   const monitors = state.monitors || [];
+  const activeProfileName = String(state.activeProfileName || '');
+  const title = 'Driftwatch' + (activeProfileName ? ' — ' + activeProfileName : '');
+  if (document.title !== title) document.title = title;
+  const brandTitle = document.querySelector('.brand-text h1');
+  if (brandTitle && brandTitle.textContent !== title) brandTitle.textContent = title;
+  if (els.profilesBtn) {
+    const profileLabel = activeProfileName ? 'Profiles · ' + activeProfileName : 'Profiles';
+    if (els.profilesBtn.textContent !== profileLabel) els.profilesBtn.textContent = profileLabel;
+    els.profilesBtn.title = activeProfileName ? 'Switch or create profile (active: ' + activeProfileName + ')' : 'Create or open a profile';
+  }
+
   els.banner.hidden = !state.pausedAll;
   els.empty.hidden = monitors.length > 0;
   els.list.hidden = monitors.length === 0;
@@ -567,9 +839,11 @@ function render() {
       renderModuleToggle('concurrentChecker', 'Concurrent checking', 'Run up to N monitor checks at the same time instead of one at a time.'),
       renderConcurrencySettings(), // slider: 1-10 pages at once, default 3
       renderNotificationSettings(), // sound + taskbar + openPage + coming-soon placeholders
-      renderFutureNotificationMethods()
+      renderFutureNotificationMethods(),
+      renderExperimentalProfiles()
     );
   }
+  renderProfilePicker();
 }
 
 function renderNotificationSettings() {
@@ -585,9 +859,9 @@ function renderNotificationSettings() {
   const wrap = el('div', 'notification-settings');
   wrap.append(el('h4', null, 'Notification delivery'));
 
-  wrap.append(renderNotifyToggle('sound', 'Sound (system beep)', sound, 'notifySound'));
-  wrap.append(renderNotifyToggle('taskbar', 'Taskbar notification', taskbar, 'notifyTaskbar'));
-  wrap.append(renderNotifyToggle('openPage', 'Open web page on change', openPage, 'notifyOpenPage', 'Bring the warmed page to the front instantly'));
+  wrap.append(renderNotifyToggle('sound', 'Sound (system beep)', sound, 'sound'));
+  wrap.append(renderNotifyToggle('taskbar', 'Taskbar notification', taskbar, 'taskbar'));
+  wrap.append(renderNotifyToggle('openPage', 'Open web page on change', openPage, 'openPage', 'Bring the warmed page to the front instantly'));
 
   return wrap;
 }
@@ -669,11 +943,11 @@ async function toggleConcurrency(value) {
 
 function renderFutureNotificationMethods() {
   // Greyed-out placeholder options for future notification methods. These are
-  // NOT functional in v1.0.3 — they are reserved for v1.0.4+ so users can see
-  // what's coming and the UI is ready for them.
+  // intentionally NOT functional in v1.0.4; reserved notification channels are
+  // separate from the shipped v1.0.4 profile feature.
   const methods = ['telegram', 'android', 'sms', 'whatsapp', 'discord'];
   const wrap = el('div', 'future-methods');
-  wrap.append(el('h4', null, 'Coming soon (v1.0.4+)'));
+  wrap.append(el('h4', null, 'Coming soon'));
 
   methods.forEach((method) => {
     const wrap2 = el('div', 'future-method');
@@ -1568,7 +1842,14 @@ function applyWindowChrome(next) {
   els.winMax.classList.toggle('is-maximized', maximized);
 }
 
-els.addBtn.addEventListener('click', () => window.DriftwatchForm.open(null));
+els.addBtn.addEventListener('click', () => {
+  if (!state.activeProfileId) {
+    openProfilePicker();
+    return;
+  }
+  window.DriftwatchForm.open(null);
+});
+if (els.profilesBtn) els.profilesBtn.addEventListener('click', openProfilePicker);
 els.resumeAll.addEventListener('click', () => bridge.setPausedAll(false));
 if (els.winMin) els.winMin.addEventListener('click', () => bridge.windowMinimize());
 if (els.winMax) els.winMax.addEventListener('click', () => bridge.windowToggleMaximize());

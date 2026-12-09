@@ -2,6 +2,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   getState: () => ipcRenderer.invoke('state:get'),
+  // v1.0.4 named profiles: create + switch; only one profile can be active.
+  profileList: () => ipcRenderer.invoke('profile:list'),
+  profileCreate: (name) => ipcRenderer.invoke('profile:create', name),
+  profileSwitch: (id) => ipcRenderer.invoke('profile:switch', id),
   getWindowState: () => ipcRenderer.invoke('window:state'),
   windowMinimize: () => ipcRenderer.invoke('window:minimize'),
   windowToggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),

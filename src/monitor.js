@@ -31,6 +31,17 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Profile switches cancel checks belonging to the profile being left. A
+// cancelled check is not a page error and must not overwrite saved monitor
+// state; callers use `cancelled` to distinguish it from ordinary failures.
+function cancelledResult() {
+  return { ok: false, cancelled: true, error: 'Check cancelled.' };
+}
+
+function isCancelled(cancelToken) {
+  return !!(cancelToken && cancelToken.cancelled);
+}
+
 /**
  * Accepts either a plain selector string (older monitors) or a spec:
  * { parts: [{ selector, label }], exclude: [selectors], mode: 'page'|'items',
@@ -698,15 +709,21 @@ function resetReader() {
   reader = null;
 }
 
-function loadAndExtract(url, spec, existingWin = null) {
+function loadAndExtract(url, spec, existingWin = null, cancelToken = null) {
   // `existingWin` lets a caller supply its own hidden reader (for concurrent
   // checks that cannot share the single global reader). When it is provided,
   // this function never resets the shared reader; the caller owns the window
   // lifetime. When it is null, the reusable global reader is used (unchanged
-  // default behavior).
+  // default behavior). `cancelToken`, when supplied, lets profile switching
+  // settle this read early and tear down its reader without recording an error.
   const options = normalizeSpec(spec);
 
   return new Promise((resolve) => {
+    if (isCancelled(cancelToken)) {
+      resolve(cancelledResult());
+      return;
+    }
+
     let win;
     try {
       win = existingWin || ensureReader();
@@ -720,6 +737,13 @@ function loadAndExtract(url, spec, existingWin = null) {
     let timer = null;
     let loadWatchdog = null;
     let loadFinished = false;
+
+    // Cancellation resolves the outer promise first; any load/navigation error
+    // caused by stopping Chromium can no longer turn it into a check failure.
+    function onCancel() {
+      settle(cancelledResult());
+      if (!existingWin) resetReader();
+    }
 
     const onFailLoad = (_event, code, description, _validatedUrl, isMainFrame) => {
       if (!isMainFrame) return;
@@ -851,7 +875,8 @@ function loadAndExtract(url, spec, existingWin = null) {
       wc.removeListener('did-finish-load', onFinished);
       wc.removeListener('render-process-gone', onGone);
       wc.removeListener('unresponsive', onUnresponsive);
-      resolve(result);
+      if (cancelToken && cancelToken.onCancel === onCancel) cancelToken.onCancel = null;
+      resolve(isCancelled(cancelToken) ? cancelledResult() : result);
     }
 
     const totalTimeout = Math.min(
@@ -886,6 +911,15 @@ function loadAndExtract(url, spec, existingWin = null) {
     wc.on('did-finish-load', onFinished);
     wc.on('render-process-gone', onGone);
     wc.on('unresponsive', onUnresponsive);
+    if (cancelToken) {
+      cancelToken.onCancel = onCancel;
+      // Cancellation may have happened between the initial check and listener
+      // registration; never start a new navigation for an already-cancelled run.
+      if (isCancelled(cancelToken)) {
+        onCancel();
+        return;
+      }
+    }
 
     try {
       if (wc.isLoading()) wc.stop();
@@ -899,13 +933,15 @@ function loadAndExtract(url, spec, existingWin = null) {
   });
 }
 
-async function attempt(url, spec) {
-  const result = await loadAndExtract(url, spec);
+async function attempt(url, spec, cancelToken = null) {
+  const result = await loadAndExtract(url, spec, null, cancelToken);
+  if (result.cancelled || isCancelled(cancelToken)) return cancelledResult();
   if (!result.ok && /ERR_(FAILED|ABORTED)/.test(result.error || '')) {
     // Chromium can abort a load in a reused window; a fresh window usually succeeds.
     resetReader();
     await delay(500);
-    return loadAndExtract(url, spec);
+    if (isCancelled(cancelToken)) return cancelledResult();
+    return loadAndExtract(url, spec, null, cancelToken);
   }
   return result;
 }
@@ -1066,8 +1102,9 @@ function createTempReader() {
  * runs one check, then destroys it. Callers must bound concurrency (see
  * src/concurrent-checker.js); nothing inside this function throttles.
  */
-async function checkUrlConcurrent(url, spec) {
+async function checkUrlConcurrent(url, spec, cancelToken = null) {
   let temp = null;
+  if (isCancelled(cancelToken)) return cancelledResult();
   try {
     temp = createTempReader();
   } catch (err) {
@@ -1075,8 +1112,9 @@ async function checkUrlConcurrent(url, spec) {
   }
 
   try {
-    return await loadAndExtract(url, spec, temp);
+    return await loadAndExtract(url, spec, temp, cancelToken);
   } catch (err) {
+    if (isCancelled(cancelToken) || (err && err.cancelled)) return cancelledResult();
     return { ok: false, error: String(err && err.message ? err.message : err) };
   } finally {
     try {
@@ -1091,8 +1129,11 @@ async function checkUrlConcurrent(url, spec) {
  * Load a page and return its readable text, cleaned markup and (in items mode)
  * the parsed item list.
  */
-function checkUrl(url, spec) {
-  const job = queue.then(() => attempt(url, spec));
+function checkUrl(url, spec, cancelToken = null) {
+  const job = queue.then(() => {
+    if (isCancelled(cancelToken)) return cancelledResult();
+    return attempt(url, spec, cancelToken);
+  });
   queue = job.then(
     () => undefined,
     () => undefined

@@ -74,6 +74,16 @@ function step(name) {
   console.log('app-behavior step: ' + name);
 }
 
+// v1.0.4 stores monitors inside named profiles. These assertions read the
+// active profile; legacy flat-file checks retain a fallback for clarity.
+function readSavedMonitors() {
+  const parsed = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+  if (Array.isArray(parsed.monitors)) return parsed.monitors;
+  const profiles = Array.isArray(parsed.profiles) ? parsed.profiles : [];
+  const active = profiles.find((profile) => profile.id === parsed.activeProfileId) || profiles[0];
+  return active && Array.isArray(active.monitors) ? active.monitors : [];
+}
+
 async function waitForAppRenderer(win) {
   let ready = null;
   for (let i = 0; i < 30 && !ready; i++) {
@@ -301,7 +311,7 @@ app.whenReady().then(async () => {
     // Renaming keeps the saved baseline...
     await win.webContents.executeJavaScript("window.api.updateMonitor('seed', { name: 'Seeded rename' })");
     await delay(500);
-    let saved = JSON.parse(fs.readFileSync(dataFile, 'utf8')).monitors.find((m) => m.id === 'seed');
+    let saved = readSavedMonitors().find((m) => m.id === 'seed');
     assert.ok(saved.current && saved.versions.length === 1, 'renaming must not throw away the baseline');
     step('rename kept the baseline');
 
@@ -309,7 +319,7 @@ app.whenReady().then(async () => {
     // check after editing cannot look like a change.
     await win.webContents.executeJavaScript("window.api.updateMonitor('seed', { selector: '.price' })");
     await delay(500);
-    saved = JSON.parse(fs.readFileSync(dataFile, 'utf8')).monitors.find((m) => m.id === 'seed');
+    saved = readSavedMonitors().find((m) => m.id === 'seed');
     assert.strictEqual(saved.selector, '.price', 'the new selector should be saved');
     assert.strictEqual(saved.current, null, 'changing the selector should clear the baseline');
     assert.ok(saved.rebasedAt, 'the change of subject should be recorded');
@@ -319,7 +329,7 @@ app.whenReady().then(async () => {
     // Changing the page URL is also a new subject to watch.
     await win.webContents.executeJavaScript("window.api.updateMonitor('seed2', { url: 'http://127.0.0.1:1/other' })");
     await delay(500);
-    const moved = JSON.parse(fs.readFileSync(dataFile, 'utf8')).monitors.find((m) => m.id === 'seed2');
+    const moved = readSavedMonitors().find((m) => m.id === 'seed2');
     assert.strictEqual(moved.current, null, 'changing the URL should clear the baseline');
     assert.strictEqual(moved.versions.length, 1, 'versions from the old page are archived, not deleted');
     step('url change reset the baseline');
@@ -329,7 +339,7 @@ app.whenReady().then(async () => {
       "window.api.updateMonitor('seed', { watchMode: 'items', selector: '' })"
     );
     assert.strictEqual(rejected.ok, false, 'item mode without a selector must be rejected');
-    const unchanged = JSON.parse(fs.readFileSync(dataFile, 'utf8')).monitors.find((m) => m.id === 'seed');
+    const unchanged = readSavedMonitors().find((m) => m.id === 'seed');
     assert.strictEqual(unchanged.watchMode, 'page', 'the rejected edit must not change the saved monitor');
     assert.strictEqual(unchanged.selector, '.price', 'the rejected edit must not change the selector');
     step('item mode without a selector rejected');
@@ -379,7 +389,7 @@ app.whenReady().then(async () => {
     );
     assert.strictEqual(autoNamed.ok, true, 'the unnamed monitor should be added: ' + (autoNamed.error || ''));
     await delay(2400);
-    const autoNamedSaved = JSON.parse(fs.readFileSync(dataFile, 'utf8')).monitors.find((m) => m.id === autoNamed.id);
+    const autoNamedSaved = readSavedMonitors().find((m) => m.id === autoNamed.id);
     assert.strictEqual(autoNamedSaved.name, 'Real page title', 'a blank name should be filled from the page title');
     assert.strictEqual(autoNamedSaved.autoName, false, 'the auto name should only be applied once');
     step('blank name used the page title');
@@ -405,7 +415,7 @@ app.whenReady().then(async () => {
     let pausedSaved = null;
     for (let i = 0; i < 25; i++) {
       await delay(150);
-      pausedSaved = JSON.parse(fs.readFileSync(dataFile, 'utf8')).monitors.find((m) => m.id === pausedNamed.id);
+      pausedSaved = readSavedMonitors().find((m) => m.id === pausedNamed.id);
       if (pausedSaved && pausedSaved.name === 'Real page title') break;
     }
     assert.strictEqual(pausedSaved.name, 'Real page title', 'a paused monitor should still take the page title');
@@ -436,7 +446,7 @@ app.whenReady().then(async () => {
     await delay(2800);
 
     const readPartsMonitor = () =>
-      JSON.parse(fs.readFileSync(dataFile, 'utf8')).monitors.find((m) => m.id === added.id);
+      readSavedMonitors().find((m) => m.id === added.id);
 
     let partsMonitor = readPartsMonitor();
     assert.ok(partsMonitor.current, 'the first check should store a baseline');

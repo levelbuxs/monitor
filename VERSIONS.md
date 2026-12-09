@@ -9,7 +9,7 @@ Driftwatch keeps two kinds of version checkpoints:
 
 ## Current version
 
-**v1.0.3** — concurrent checking (1-10 pages at once, default 3), background page pool, notification center (sound + taskbar + instant page open + coming-soon methods), reserved monetization stubs. Built on v1.0.2 optional modules and v1.0.1 retention + checkpointing.
+**v1.0.4** — named profiles (one active profile; create + switch; per-profile monitors + history + schedules; paused-where-left switching; cancelled in-flight checks; shared app settings; disabled Experimental multi-profile placeholder), profile-store migration + checkpoint, and safe measured optimizations (inactive profiles idle; active-only scheduling/rendering; reduced broadcasts + unchanged-save writes; existing coalescing + lazy history + renderer diffing retained). Built on v1.0.3 concurrent checking + page pool + notifications and v1.0.2 optional modules.
 
 ## Reverting
 

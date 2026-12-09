@@ -73,6 +73,12 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Shared shape for a check stopped by a profile switch. Cancellation is not a
+// check failure, and callers can return before touching saved monitor data.
+function cancelledCheckResult() {
+  return { ok: false, cancelled: true, error: 'Check cancelled.' };
+}
+
 module.exports = {
   /**
    * Inject the page-pool instance. Called once by the coordinator (main.js)
@@ -118,9 +124,11 @@ module.exports = {
    * @param {string} url - page address to check.
    * @param {object} spec - extraction spec passed to checkUrl.
    * @param {object} page - pooled page acquired by the caller.
+   * @param {object} cancelToken - optional token; `cancelled=true` + `cancel()`
+   *   stops a check without converting cancellation into a monitor error.
    * @returns {Promise<{ok:boolean, error?:string, ...}>} the checkUrl result.
    */
-  async checkWithPool(id, url, spec, page) {
+  async checkWithPool(id, url, spec, page, cancelToken = null) {
     // Never throw synchronously: wrap the entire body so any failure — whether
     // a thrown exception or a rejected promise — becomes a result object the
     // coordinator can handle instead of an exception that would break the tick
@@ -129,7 +137,10 @@ module.exports = {
     try {
       // Stagger checks that start in the same tick so they do not hit the
       // network simultaneously. Skipped when concurrent checking is disabled.
+      if (cancelToken && cancelToken.cancelled) return cancelledCheckResult();
+
       if (enabled) await waitForStagger();
+      if (cancelToken && cancelToken.cancelled) return cancelledCheckResult();
 
       const checkUrl = resolveCheckUrl();
       if (typeof checkUrl !== 'function') {
@@ -147,10 +158,14 @@ module.exports = {
       // Run the existing page read on the pooled page context. checkUrl manages
       // its own hidden reader window; the pooled page is the browsing context
       // the check runs within.
-      const result = await checkUrl(String(url || ''), spec || {});
+      const result = await checkUrl(String(url || ''), spec || {}, cancelToken);
 
+      if (cancelToken && cancelToken.cancelled) return cancelledCheckResult();
       return result;
     } catch (err) {
+      // Profile-switch cancellation returns a distinct non-error result; other
+      // network / selector / timeout failures retain existing error behavior.
+      if ((cancelToken && cancelToken.cancelled) || (err && err.cancelled)) return cancelledCheckResult();
       // Any error — network failure, bad selector, timeout — is caught and
       // returned as { ok: false, error } instead of being thrown.
       return {

@@ -139,12 +139,25 @@ const calls = [];
 const listeners = [];
 const windowListeners = [];
 let windowMaximized = false;
-let state = { monitors, checking: [], pausedAll: true, historyDays: 7, now: Date.now() };
+let state = {
+  monitors,
+  checking: [],
+  pausedAll: true,
+  historyDays: 7,
+  profiles: [{ id: 'profile-1', name: 'Default', monitorCount: monitors.length, active: true }],
+  activeProfileId: 'profile-1',
+  activeProfileName: 'Default',
+  now: Date.now(),
+};
 
 const windowState = () => ({ maximized: windowMaximized });
 
 contextBridge.exposeInMainWorld('api', {
   getState: async () => state,
+  // Profile launcher test stand-ins; real wiring lives in src/preload.js.
+  profileList: async () => ({ ok: true, profiles: state.profiles, activeProfileId: state.activeProfileId }),
+  profileCreate: async (name) => ({ ok: true, activeProfileId: 'new-profile', activeProfileName: name, profiles: [] }),
+  profileSwitch: async (id) => ({ ok: true, activeProfileId: id, activeProfileName: id, profiles: state.profiles }),
   getWindowState: async () => windowState(),
   windowMinimize: async () => {
     calls.push({ type: 'window-min' });

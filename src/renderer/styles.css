@@ -2063,3 +2063,182 @@ body.modal-open {
   background: rgba(148, 163, 184, 0.12);
   text-transform: uppercase;
 }
+
+/* v1.0.4 named profiles: simple launcher, one active profile, accessible list. */
+.profile-picker-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(15, 23, 42, 0.58);
+}
+
+.profile-picker-panel {
+  width: min(520px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow-md);
+}
+
+.profile-picker-panel h2 {
+  margin: 0 0 6px;
+  font-size: 22px;
+  color: var(--ink);
+}
+
+.profile-picker-subtitle {
+  margin: 0 0 18px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.profile-picker-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.profile-name-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.profile-picker-form input[type='text'] {
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  color: var(--ink);
+  background: var(--panel-soft);
+  font: inherit;
+}
+
+.profile-picker-form input[type='text']:focus {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
+.profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-soft);
+}
+
+.profile-list-empty {
+  margin: 0;
+  padding: 14px 10px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.profile-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.profile-option:hover,
+.profile-option.is-active-profile {
+  background: var(--accent-soft);
+}
+
+.profile-option-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.profile-option-text strong {
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.profile-option-meta {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.profile-picker-error {
+  min-height: 18px;
+  margin: -6px 0 0;
+  color: var(--err-strong);
+  font-size: 12px;
+}
+
+.profile-picker-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.profile-picker-actions .btn {
+  min-width: 96px;
+}
+
+.experimental-settings {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.experimental-settings h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.experimental-option {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.experimental-option input:disabled {
+  cursor: not-allowed;
+}
+
+@media (max-width: 760px) {
+  .profile-picker-overlay {
+    padding: 12px;
+  }
+
+  .profile-picker-panel {
+    max-height: calc(100vh - 24px);
+    padding: 18px;
+  }
+
+  .profile-picker-actions {
+    flex-direction: column-reverse;
+  }
+
+  .profile-picker-actions .btn {
+    width: 100%;
+  }
+}
